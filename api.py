@@ -535,6 +535,22 @@ def _safe_uploaded_relative_path(relative_path, fallback_name):
     return os.path.join(*safe_parts)
 
 
+def _processed_page_payload(processed_path, original_bytes, extension):
+    """Bytes to store for a processed page.
+
+    A model that found nothing to fix hands the page back byte for byte
+    (Aletheia-Lens copies pages with no mosaic). Re-encoding such a page
+    only costs time (lossless WebP takes seconds per page) and, for JPEG,
+    adds a generation of compression loss, so the original bytes are kept.
+    """
+    # Opened exactly as _encode_processed_page opens it.
+    with open(processed_path, 'rb') as handle:
+        processed_bytes = handle.read()
+    if processed_bytes == original_bytes:
+        return original_bytes
+    return _encode_processed_page(processed_path, original_bytes, extension)
+
+
 def _encode_processed_page(processed_path, original_bytes, extension):
     """Encode a processed page in its original format and retain image metadata."""
     extension = extension.casefold()
@@ -646,11 +662,10 @@ def _copy_archive_with_processed_pages(source_archive, destination, results, pag
                     original_bytes = source.read(member)
                     replacement = replacements.get(index)
                     if replacement and replacement.get("processed_path"):
-                        extension = member.filename.rsplit('.', 1)[-1]
-                        payload = _encode_processed_page(
+                        payload = _processed_page_payload(
                             replacement["processed_path"],
                             original_bytes,
-                            extension,
+                            member.filename.rsplit('.', 1)[-1],
                         )
                     else:
                         payload = original_bytes
