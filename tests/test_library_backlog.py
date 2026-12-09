@@ -1574,7 +1574,10 @@ class LibraryBacklogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "enable reprocess"):
                 store.requeue_book(str(archive), ["mosaic"])
             self.assertEqual(store.requeue_book(str(archive), ["mosaic"], True), ["mosaic"])
-            self.assertEqual(json.loads(store.claim_job()["selected_sequence"]), ["mosaic"])
+            job = store.claim_job()
+            self.assertEqual(json.loads(job["selected_sequence"]), ["mosaic"])
+            # The worker needs the flag too, or the pipeline skips the book.
+            self.assertEqual(job["reprocess"], 1)
 
     def test_unchanged_rescan_does_not_reopen_archive_or_duplicate_same_scan_counts(self):
         with tempfile.TemporaryDirectory() as directory:

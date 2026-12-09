@@ -645,6 +645,7 @@ class BacklogStore:
                 ("series_path", "TEXT"),
                 ("queue_priority", "INTEGER NOT NULL DEFAULT 0"),
                 ("source_key", "TEXT"),
+                ("reprocess", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE books ADD COLUMN {name} {definition}")
@@ -917,7 +918,7 @@ class BacklogStore:
                        metadata_title=?, metadata_tags=?, eligibility_reason=?, state=?,
                        selected_sequence=?, attempts=0, current_stage=NULL, queued_at=?,
                        last_error=?, completed_at=NULL, updated_at=?, eligibility_version=?,
-                       auto_detect=1, detected_methods=NULL, detected_pages=NULL,
+                       auto_detect=1, reprocess=0, detected_methods=NULL, detected_pages=NULL,
                        detection_checked_at=NULL, detection_duration_seconds=NULL,
                        detection_page_count=NULL, archive_page_count=?, series_path=?
                        WHERE id=?""",
@@ -1655,11 +1656,12 @@ class BacklogStore:
                 """UPDATE books SET state='queued', selected_sequence=?, attempts=0,
                    queued_at=?, started_at=NULL, completed_at=NULL, current_stage=NULL,
                    duration_seconds=NULL, last_error=NULL, output_path=NULL,
-                   file_size=?, mtime_ns=?, updated_at=?, auto_detect=?,
+                   file_size=?, mtime_ns=?, updated_at=?, auto_detect=?, reprocess=?,
                    detected_methods=NULL, detected_pages=NULL, detection_checked_at=NULL,
                    detection_duration_seconds=NULL, detection_page_count=NULL
                    WHERE id=?""",
-                (json.dumps(sequence), now, stat.st_size, stat.st_mtime_ns, now, int(automatic), row["id"]),
+                (json.dumps(sequence), now, stat.st_size, stat.st_mtime_ns, now, int(automatic),
+                 int(reprocess), row["id"]),
             )
             for stage in sequence:
                 db.execute(

@@ -1497,6 +1497,8 @@ def _configured_backup_offload():
             "--source-root", source_root, "--destination-root", destination, "--apply",
             "--fallback-series", fallback_series(job),
         ]
+        if result is not None and result.get("status") == "skipped":
+            return  # Nothing was replaced, so there is no original to offload.
         if result is not None:
             backup_path = result.get("backup_path")
             if not backup_path:
@@ -1600,6 +1602,9 @@ def _process_backlog_archive(source_path, sequence, job):
             event_callback=record_pipeline_event,
             session_callback=register_session,
             page_methods=page_methods,
+            # A requeue with "Reprocess" must repeat methods the archive
+            # already records; without this the pipeline skips the book.
+            reprocess=bool(job.get("reprocess")),
         )
         return result
     finally:
