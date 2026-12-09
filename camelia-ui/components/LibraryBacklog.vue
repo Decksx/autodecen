@@ -250,7 +250,7 @@
                 <div class="flex flex-wrap items-center gap-2">
                     <button class="rounded-md px-4 py-2 text-sm font-medium bg-highlight-med text-text disabled:opacity-40"
                         :disabled="bulkRunning || busy" @click="previewBulk">
-                        Count books
+                        {{ busy && !bulkRunning && !bulkPreview ? 'Counting…' : 'Count books' }}
                     </button>
                     <button class="rounded-md px-4 py-2 text-sm font-medium bg-iris text-base disabled:opacity-40"
                         :disabled="bulkRunning || busy || !bulkPreview || bulkPreview.count === 0 || (!bulkAutomatic && bulkMethods.length === 0)"
@@ -505,12 +505,20 @@ function finalizationLabel(phase: string): string {
     return labels[phase] ?? phase.replaceAll('_', ' ');
 }
 
-function previewBulk(): void {
+// Errors stay in this panel: the shared actionError line sits at the top of
+// the page, out of view from here, so a failed count looked like nothing happened.
+async function previewBulk(): Promise<void> {
     bulkError.value = '';
     bulkProgress.value = null;
-    void run(async () => {
+    bulkPreview.value = null;
+    busy.value = true;
+    try {
         bulkPreview.value = await previewBulkRequeue(selectedRoot.value, bulkScope.value);
-    });
+    } catch (cause) {
+        bulkError.value = cause instanceof Error ? cause.message : 'Could not count books';
+    } finally {
+        busy.value = false;
+    }
 }
 
 // The preview fixes the population (max_id); batches page through it so a
