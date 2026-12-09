@@ -67,3 +67,5 @@ jobs:
       - run: python -m playwright install --with-deps chromium
       - name: Built prune feedback behavior
         run: python ../tests/ui/test_prune_feedback.py
+      - name: Built library queue layout
+        run: python ../tests/ui/test_console_layout.py

@@ -1,16 +1,6 @@
 <template>
-    <div class="rounded-md bg-base border border-overlay p-4 space-y-4">
-        <div class="flex items-center justify-between gap-3">
-            <h3 class="text-sm text-foam">Book queue</h3>
-            <button class="text-sm text-iris underline" :aria-expanded="expanded" @click="expanded = !expanded">
-                {{ expanded ? 'Hide queue' : 'View and edit queue' }}
-            </button>
-        </div>
-        <template v-if="expanded">
-            <p class="text-xs text-subtle">
-                Process next overrides the usual short-book order and respects library schedules.
-                Hold removes a book from processing until you return it to the queue. Archives stay on disk.
-            </p>
+    <!-- Shown inside the Library queue's "Queue" tab, which supplies the frame. -->
+    <div class="space-y-4">
             <form class="flex flex-col sm:flex-row gap-2" @submit.prevent="search">
                 <label class="flex-1">
                     <span class="block text-xs text-subtle mb-1">Search titles or paths</span>
@@ -132,7 +122,6 @@
                     <button type="button" class="queue-button" :disabled="busy" @click="editing = null">Cancel edit</button>
                 </div>
             </form>
-        </template>
     </div>
 </template>
 
@@ -143,7 +132,6 @@ import type { LibraryQueueBook, LibraryQueueEdit, LibraryQueuePage, ProcessingTy
 
 defineProps<{ roots: string[]; canRunOne?: boolean }>();
 const emit = defineEmits<{ changed: []; inspect: [path: string] }>();
-const expanded = ref(true);
 const page = ref<LibraryQueuePage | null>(null);
 const state = ref('queued');
 const root = ref('');
@@ -273,10 +261,9 @@ function save(): void {
     });
 }
 watch([state, root], () => { offset.value = 0; selected.value = []; void load(); });
-watch(expanded, value => { if (value) void load(); });
 onMounted(() => {
     void load();
-    timer = setInterval(() => { if (expanded.value && !loading.value && !busy.value && !editing.value) void load(); }, 5000);
+    timer = setInterval(() => { if (!loading.value && !busy.value && !editing.value) void load(); }, 5000);
 });
 onUnmounted(() => { ++requestVersion; if (timer) clearInterval(timer); endPruneProgress(); });
 </script>
