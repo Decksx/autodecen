@@ -294,6 +294,50 @@ export async function requeueLibraryBook(
     return data.selected_sequence as ProcessingType[];
 }
 
+export type BulkRequeueScope = 'completed' | 'all';
+
+export interface BulkRequeuePreview {
+    root: string;
+    scope: BulkRequeueScope;
+    count: number;
+    max_id: number;
+}
+
+export interface BulkRequeueBatch {
+    visited: number;
+    queued: number;
+    refused: Record<string, number>;
+    examples: Array<{ source_path: string; error: string }>;
+    next_after_id: number;
+    done: boolean;
+}
+
+export async function previewBulkRequeue(root: string, scope: BulkRequeueScope): Promise<BulkRequeuePreview> {
+    return backlogRequest('/queue/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ root, scope, dry_run: true })
+    }) as Promise<BulkRequeuePreview>;
+}
+
+export async function bulkRequeueBatch(
+    preview: BulkRequeuePreview,
+    modelTypes: ProcessingType[],
+    reprocess: boolean,
+    automatic: boolean,
+    afterId: number,
+    limit = 50
+): Promise<BulkRequeueBatch> {
+    return backlogRequest('/queue/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            root: preview.root, scope: preview.scope, dry_run: false, model_types: modelTypes,
+            reprocess, automatic, after_id: afterId, max_id: preview.max_id, limit
+        })
+    }) as Promise<BulkRequeueBatch>;
+}
+
 export interface LibraryQueueBook {
     id: number;
     source_path: string;
