@@ -112,6 +112,24 @@ class ProcessingUpdateTests(unittest.TestCase):
             '_Unclassified',
         )
 
+    def test_backup_offload_ignores_a_skipped_result(self):
+        # A skipped book was never replaced, so it has no original to offload
+        # and must not pause the queue with a missing-backup error.
+        with mock.patch.object(api.os.path, 'isfile', return_value=True),                 mock.patch.object(api.os.path, 'isdir', return_value=True),                 mock.patch.object(api.shutil, 'disk_usage', return_value=mock.Mock(free=2**40)),                 mock.patch.object(api.subprocess, 'run') as run:
+            offload = api._configured_backup_offload()
+            offload({'source_path': 'book.cbz'}, {'status': 'skipped', 'path': 'book.cbz'})
+            with self.assertRaisesRegex(RuntimeError, 'did not report its original backup'):
+                offload({'source_path': 'book.cbz'}, {'path': 'book.cbz'})
+        run.assert_not_called()
+
+    def test_backlog_worker_passes_the_book_reprocess_flag_to_the_pipeline(self):
+        for stored, expected in ((1, True), (0, False)):
+            job = {'id': 1, 'root_path': r'X:\comix', 'reprocess': stored}
+            with mock.patch.object(api, 'process_cbz_archive_sync',
+                                   return_value=({'path': 'b.cbz'}, 's')) as run:
+                api._process_backlog_archive('b.cbz', ['mosaic'], job)
+            self.assertIs(run.call_args.kwargs['reprocess'], expected)
+
     def test_backup_offload_uses_library_series_folder_as_metadata_fallback(self):
         completed = mock.Mock(returncode=0, stdout='', stderr='')
         with mock.patch.object(api.os.path, 'isfile', return_value=True), \
