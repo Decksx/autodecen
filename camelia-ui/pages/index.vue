@@ -1,20 +1,32 @@
 <template>
     <main v-auto-animate>
-        <FileUploader
-            v-model:selectedFiles="selectedFiles"
-            v-model:localCbzPath="localCbzPath"
-            v-model:outputLocation="outputLocation"
-            v-model:customOutputRoot="customOutputRoot" />
-
-        <ProcessingOptions
-            v-model:processingTypes="processingTypes"
-            v-model:reprocess="reprocess"
-            :canProcess="canProcess"
-            :isProcessing="isProcessing"
-            @process="processImages"
-            @cancel="cancelProcessing" />
-
         <LibraryBacklog />
+
+        <!-- One-off processing of uploaded files or a folder, outside the library queue. -->
+        <section class="container mt-4">
+            <details class="bg-surface rounded-lg border border-overlay" :open="manualOpen"
+                @toggle="manualOpen = ($event.target as HTMLDetailsElement).open">
+                <summary class="cursor-pointer select-none p-4 text-foam">
+                    Process files or a folder directly
+                    <span class="text-xs text-subtle">(outside the library queue)</span>
+                </summary>
+                <div class="pb-4">
+                    <FileUploader
+                        v-model:selectedFiles="selectedFiles"
+                        v-model:localCbzPath="localCbzPath"
+                        v-model:outputLocation="outputLocation"
+                        v-model:customOutputRoot="customOutputRoot" />
+
+                    <ProcessingOptions
+                        v-model:processingTypes="processingTypes"
+                        v-model:reprocess="reprocess"
+                        :canProcess="canProcess"
+                        :isProcessing="isProcessing"
+                        @process="processImages"
+                        @cancel="cancelProcessing" />
+                </div>
+            </details>
+        </section>
 
         <LoadingConsole
             :message="processingMessage"
@@ -69,6 +81,8 @@ const outputLocation = ref<OutputLocation>('automatic');
 const customOutputRoot = ref('');
 const processingTypes = ref<ProcessingType[]>(['black_bars']);
 const reprocess = ref(false);
+// Stays open while a direct job runs so its controls are not hidden.
+const manualOpen = ref(false);
 const isProcessing = ref(false);
 const showLogs = ref(false);
 const results = ref<ResultItem[]>([]);

@@ -132,12 +132,27 @@ export interface LibraryBacklogStatus {
     current_file: string | null;
     current_stage: string | null;
     recent_books: LibraryBookProgress[];
+    /** Outcomes since the queue last started; null before the first start. */
+    run?: LibraryRunSummary | null;
+    /** The failure that made the worker pause the queue; null for a manual pause. */
+    pause_reason?: { event_type: string; message: string; at: string } | null;
     events: Array<{
         id: number;
         event_type: string;
         message: string;
         created_at: string;
     }>;
+}
+
+export interface LibraryRunSummary {
+    started_at: string;
+    outcomes: Record<'completed' | 'failed' | 'quarantined' | 'skipped', number>;
+    done: number;
+    /** done plus what is still queued. */
+    total: number;
+    pages_changed: number;
+    /** Completed books this run that have a measured pages_changed. */
+    books_measured: number;
 }
 
 export interface LibraryBookProgress {
@@ -160,6 +175,8 @@ export interface LibraryBookProgress {
     detection_page_count: number | null;
     archive_page_count: number | null;
     series_path: string | null;
+    /** Processed pages that visibly changed; null for books finished before it was measured. */
+    pages_changed?: number | null;
     selected_sequence: ProcessingType[];
     stages: Array<{
         stage: ProcessingType;
