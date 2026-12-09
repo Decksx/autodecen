@@ -646,6 +646,7 @@ class BacklogStore:
                 ("queue_priority", "INTEGER NOT NULL DEFAULT 0"),
                 ("source_key", "TEXT"),
                 ("reprocess", "INTEGER NOT NULL DEFAULT 0"),
+                ("pages_changed", "INTEGER"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE books ADD COLUMN {name} {definition}")
@@ -971,7 +972,15 @@ class BacklogStore:
         if status not in {"running", "paused", "stopped"}:
             raise ValueError(f"Invalid queue status: {status}")
         with self.connect() as db:
-            db.execute("UPDATE controls SET value=?, updated_at=? WHERE name='queue'", (status, utc_now()))
+            previous = db.execute("SELECT value FROM controls WHERE name='queue'").fetchone()
+            now = utc_now()
+            db.execute("UPDATE controls SET value=?, updated_at=? WHERE name='queue'", (status, now))
+            if status == "running" and (previous is None or previous["value"] != "running"):
+                # The GUI's "this run" counts outcomes logged after this point.
+                last_outcome = db.execute("SELECT COALESCE(MAX(id), 0) FROM outcome_log").fetchone()[0]
+                db.execute("INSERT INTO controls(name,value,updated_at) VALUES('run_baseline',?,?) "
+                           "ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                           (json.dumps({"at": now, "outcome_id": last_outcome}), now))
             self._event(db, f"queue_{status}", f"Processing queue {status}")
 
     def queue_control(self) -> str:
@@ -1307,7 +1316,8 @@ class BacklogStore:
             self._event(db, event, message, book_id=book_id)
 
     def finish_job(self, book_id: int, output_path: str,
-                   duration_seconds: float | None = None) -> None:
+                   duration_seconds: float | None = None,
+                   pages_changed: int | None = None) -> None:
         output_stat = os.stat(output_path)
         now = utc_now()
         with self.connect() as db:
@@ -1336,7 +1346,7 @@ class BacklogStore:
             db.execute(
                 """UPDATE books SET state='completed', current_stage=NULL, output_path=?,
                    file_size=?, mtime_ns=?, last_error=NULL, completed_at=?,
-                   duration_seconds=?, updated_at=?
+                   duration_seconds=?, pages_changed=?, updated_at=?
                    WHERE id=?""",
                 (
                     output_path,
@@ -1344,6 +1354,7 @@ class BacklogStore:
                     output_stat.st_mtime_ns,
                     now,
                     duration_seconds,
+                    pages_changed,
                     now,
                     book_id,
                 ),
@@ -1791,7 +1802,7 @@ class BacklogStore:
                 "last_error", "started_at", "completed_at", "duration_seconds", "updated_at",
                 "auto_detect", "detected_methods", "detected_pages", "detection_checked_at",
                 "detection_duration_seconds", "detection_page_count",
-                "archive_page_count", "series_path",
+                "archive_page_count", "series_path", "pages_changed",
             )}
             item["detected_methods"] = json.loads(item["detected_methods"]) if item["detected_methods"] else None
             detected_pages = json.loads(item["detected_pages"]) if item["detected_pages"] else None
@@ -1856,6 +1867,7 @@ class BacklogStore:
                             updated_at DESC, id DESC LIMIT 12"""
             ).fetchall()
             events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (event_limit,)).fetchall()]
+            run = self._run_summary(db, counts_queued=counts.get("queued", 0))
             return {
                 "allowed_roots": list(DEFAULT_ROOTS),
                 "scan": dict(scan) if scan else None,
@@ -1883,7 +1895,79 @@ class BacklogStore:
                 "current_stage": current["current_stage"] if current else None,
                 "recent_books": self._progress_rows(db, recent),
                 "events": list(reversed(events)),
+                "run": run,
+                "pause_reason": self._pause_reason(db),
             }
+
+    @staticmethod
+    def _run_summary(db: sqlite3.Connection, counts_queued: int) -> dict | None:
+        """Outcomes since the queue last started, for the GUI's progress bar.
+
+        ``outcome_log`` logs each book entering an outcome state, so a book
+        that completes twice in one run counts twice; ``total`` is that done
+        count plus what is still queued.
+        """
+        row = db.execute("SELECT value FROM controls WHERE name='run_baseline'").fetchone()
+        if row is None:
+            return None
+        baseline = json.loads(row["value"])
+        outcomes = {state: 0 for state in OUTCOME_STATES}
+        for item in db.execute(
+            "SELECT state, COUNT(*) AS n FROM outcome_log WHERE id > ? GROUP BY state",
+            (baseline["outcome_id"],),
+        ):
+            outcomes[item["state"]] = item["n"]
+        pages = db.execute(
+            """SELECT COALESCE(SUM(b.pages_changed), 0) AS changed,
+                      COUNT(b.pages_changed) AS measured
+               FROM books b
+               WHERE b.state='completed' AND b.id IN (
+                   SELECT book_id FROM outcome_log WHERE id > ? AND state='completed')""",
+            (baseline["outcome_id"],),
+        ).fetchone()
+        done = sum(outcomes.values())
+        return {
+            "started_at": baseline["at"],
+            "outcomes": outcomes,
+            "done": done,
+            "total": done + counts_queued,
+            "pages_changed": pages["changed"],
+            "books_measured": pages["measured"],
+        }
+
+    # Event types that make the worker pause the queue on its own.
+    AUTO_PAUSE_EVENTS = ("backup_failure", "sync_failure", "single_book_error", "job_failed", "scan_error")
+
+    @classmethod
+    def _pause_reason(cls, db: sqlite3.Connection) -> dict | None:
+        """Why the queue last paused, when the worker (not a person) paused it."""
+        paused = db.execute(
+            "SELECT id, created_at FROM events WHERE event_type IN ('queue_paused','queue_stopped') "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if paused is None:
+            return None
+        resumed = db.execute(
+            "SELECT 1 FROM events WHERE event_type='queue_running' AND id > ? LIMIT 1", (paused["id"],)
+        ).fetchone()
+        if resumed is not None:
+            return None
+        placeholders = ",".join("?" for _ in cls.AUTO_PAUSE_EVENTS)
+        # Only a failure logged just before the pause, within the same run.
+        cause = db.execute(
+            f"""SELECT event_type, message, created_at FROM events
+                WHERE id < ? AND id > COALESCE(
+                    (SELECT MAX(id) FROM events WHERE event_type='queue_running' AND id < ?), 0)
+                  AND event_type IN ({placeholders})
+                ORDER BY id DESC LIMIT 1""",
+            (paused["id"], paused["id"], *cls.AUTO_PAUSE_EVENTS),
+        ).fetchone()
+        if cause is None:
+            return None
+        gap = (datetime.fromisoformat(paused["created_at"]) - datetime.fromisoformat(cause["created_at"])).total_seconds()
+        if gap > 5:
+            return None
+        return {"event_type": cause["event_type"], "message": cause["message"], "at": paused["created_at"]}
 
 
 class LibraryBacklog:
@@ -2447,7 +2531,8 @@ class LibraryBacklog:
                 if not set(sequence).issubset(inspection["applied_methods"]):
                     raise RuntimeError("Processed archive is missing one or more completed method tags")
                 self.store.finish_job(
-                    book_id, output_path, time.perf_counter() - book_started
+                    book_id, output_path, time.perf_counter() - book_started,
+                    pages_changed=result.get("pages_changed") if isinstance(result, dict) else None,
                 )
             except Exception as exc:  # worker boundary: persist every failure
                 if self._finish_cancellation(job):

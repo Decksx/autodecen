@@ -23,7 +23,7 @@ from flask import Flask, request, jsonify, send_file, Response, stream_with_cont
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
-from PIL import Image, ImageCms
+from PIL import Image, ImageChops, ImageCms
 from library_backlog import (
     BacklogStore,
     DEFAULT_SEQUENCE,
@@ -698,6 +698,42 @@ def _verify_rebuilt_archive(source_archive, rebuilt_archive, page_indices, resul
                 )
 
 
+# A pixel differing by more than this (0-255, any channel) counts as edited;
+# it is well above JPEG re-encoding noise.
+CHANGED_PIXEL_THRESHOLD = 48
+# A page counts as changed when at least this many pixels were edited.
+CHANGED_PAGE_MIN_PIXELS = 64
+
+
+def _page_visibly_changed(before_bytes, after_bytes):
+    """True when a processed page differs from its source beyond encoding noise."""
+    with Image.open(io.BytesIO(before_bytes)) as before, Image.open(io.BytesIO(after_bytes)) as after:
+        if before.size != after.size:
+            return True
+        difference = ImageChops.difference(before.convert("RGB"), after.convert("RGB"))
+    # Max channel difference per pixel, then threshold to a 0/255 mask.
+    channels = difference.split()
+    mask = ImageChops.lighter(ImageChops.lighter(channels[0], channels[1]), channels[2]).point(
+        lambda value: 255 if value > CHANGED_PIXEL_THRESHOLD else 0
+    )
+    return mask.histogram()[255] >= CHANGED_PAGE_MIN_PIXELS
+
+
+def count_changed_pages(source_archive, rebuilt_archive, page_indices, results):
+    """Count processed pages whose pixels actually changed."""
+    processed = {index for index, result in zip(page_indices, results) if result.get("processed_path")}
+    changed = 0
+    with zipfile.ZipFile(source_archive) as source, zipfile.ZipFile(rebuilt_archive) as rebuilt:
+        source_members = source.infolist()
+        rebuilt_members = rebuilt.infolist()
+        for index in sorted(processed):
+            before = source.read(source_members[index])
+            after = rebuilt.read(rebuilt_members[index])
+            if before != after and _page_visibly_changed(before, after):
+                changed += 1
+    return changed
+
+
 def planned_archive_destination(original_name, relative_path=None, source_path=None,
                                 output_root=None, output_mode='suffix'):
     """Compute the exact archive destination used by filtering and writing."""
@@ -793,6 +829,11 @@ def create_processed_cbz(results, archive_context, session_id):
                 results,
             )
 
+        pages_changed = count_changed_pages(
+            filesystem_path(source_archive), filesystem_path(temporary_path), page_indices, results
+        )
+        job_log(session_id, 'METADATA', f"{pages_changed} of {len(results)} processed page(s) visibly changed")
+
         with timed_job_step(session_id, 'comicinfo_tagging', 'ComicInfo.xml tagging'):
             tag_result = add_uncensored_tag(
                 filesystem_path(temporary_path), archive_context.get("completed_methods", ())
@@ -878,6 +919,7 @@ def create_processed_cbz(results, archive_context, session_id):
             "original_deleted": original_deleted,
             "backup_path": backup_path,
             "metadata_tag": tag_result,
+            "pages_changed": pages_changed,
         }
     finally:
         if os.path.exists(filesystem_path(temporary_path)):
