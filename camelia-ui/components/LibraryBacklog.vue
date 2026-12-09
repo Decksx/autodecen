@@ -208,6 +208,71 @@
                 </button>
             </div>
 
+            <div class="rounded-md bg-base border border-overlay p-4 space-y-3" data-testid="bulk-requeue">
+                <h3 class="text-sm text-foam">Requeue many books in {{ selectedRoot }}</h3>
+                <div class="flex flex-wrap items-center gap-4 text-xs text-text">
+                    <label class="flex items-center gap-1">
+                        <input v-model="bulkScope" type="radio" value="completed" :disabled="bulkRunning" />
+                        Completed books only
+                    </label>
+                    <label class="flex items-center gap-1">
+                        <input v-model="bulkScope" type="radio" value="all" :disabled="bulkRunning" />
+                        Entire library (everything except held and processing books)
+                    </label>
+                </div>
+                <label class="flex items-center gap-2 text-xs text-text">
+                    <input v-model="bulkAutomatic" type="checkbox" :disabled="bulkRunning" />
+                    Use automatic processing
+                </label>
+                <p v-if="bulkAutomatic" class="text-xs text-subtle">
+                    Runs the censorship check again and queues only methods not yet recorded in each archive.
+                </p>
+                <template v-else>
+                    <div class="flex flex-wrap items-center gap-3 text-xs text-text">
+                        <label v-for="method in methodChoices" :key="method.value" class="flex items-center gap-1">
+                            <input v-model="bulkMethods" type="checkbox" :value="method.value" :disabled="bulkRunning" />
+                            {{ method.label }}
+                        </label>
+                        <button type="button" class="text-iris hover:text-foam" :disabled="bulkRunning"
+                            @click="bulkMethods = methodChoices.map((item) => item.value)">
+                            Select all methods
+                        </button>
+                    </div>
+                    <label class="flex items-center gap-2 text-xs text-text">
+                        <input v-model="bulkReprocess" type="checkbox" :disabled="bulkRunning" />
+                        Reprocess selected methods even if their tags are already present
+                    </label>
+                    <p class="text-xs text-subtle">
+                        Selected methods run across every page of each book, overriding automatic page detection.
+                        Without Reprocess, books that already have every selected method recorded are left alone.
+                    </p>
+                </template>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button class="rounded-md px-4 py-2 text-sm font-medium bg-highlight-med text-text disabled:opacity-40"
+                        :disabled="bulkRunning || busy" @click="previewBulk">
+                        Count books
+                    </button>
+                    <button class="rounded-md px-4 py-2 text-sm font-medium bg-iris text-base disabled:opacity-40"
+                        :disabled="bulkRunning || busy || !bulkPreview || bulkPreview.count === 0 || (!bulkAutomatic && bulkMethods.length === 0)"
+                        @click="startBulk">
+                        Queue {{ bulkPreview ? bulkPreview.count : '' }} books
+                    </button>
+                    <button v-if="bulkRunning" class="rounded-md px-4 py-2 text-sm font-medium bg-love text-base"
+                        @click="bulkStopRequested = true">
+                        Stop
+                    </button>
+                </div>
+                <p v-if="bulkPreview" class="text-xs text-subtle">
+                    {{ bulkPreview.count }} {{ bulkPreview.scope === 'completed' ? 'completed' : '' }} books in {{ bulkPreview.root }}.
+                    <template v-if="bulkProgress">
+                        Checked {{ bulkProgress.visited }} · queued {{ bulkProgress.queued }}
+                        <template v-for="(count, reason) in bulkProgress.refused" :key="reason"> · {{ reason }}: {{ count }}</template>
+                        <template v-if="bulkProgress.finished"> · {{ bulkProgress.stopped ? 'stopped' : 'done' }}</template>
+                    </template>
+                </p>
+                <p v-if="bulkError" class="text-xs text-love">{{ bulkError }}</p>
+            </div>
+
             <p v-if="refreshError" class="text-sm text-love">{{ refreshError }}</p>
             <div v-if="status?.events.length" class="max-h-48 overflow-auto rounded-md bg-base border border-overlay p-3 font-mono text-xs text-subtle">
                 <div v-for="event in status.events.slice(-12)" :key="event.id" class="py-1">
@@ -221,6 +286,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
+    bulkRequeueBatch,
+    previewBulkRequeue,
     controlLibraryDetectionMode,
     controlLibraryQueue,
     controlLibrarySchedule,
@@ -231,7 +298,9 @@ import {
     resetLibraryStatistics,
     startLibraryScan
 } from '@/services/api';
-import type { LibraryBacklogStatus, LibraryBookProgress, ProcessingType } from '@/services/api';
+import type {
+    BulkRequeuePreview, BulkRequeueScope, LibraryBacklogStatus, LibraryBookProgress, ProcessingType
+} from '@/services/api';
 import LibraryQueue from '@/components/LibraryQueue.vue';
 
 // Used only until the server reports allowed_roots. X: only: Tower's
@@ -255,6 +324,18 @@ const methodChoices: Array<{ value: ProcessingType; label: string }> = [
 ];
 let pollTimer: number | null = null;
 let selectionInitialized = false;
+
+const bulkScope = ref<BulkRequeueScope>('completed');
+const bulkAutomatic = ref(false);
+const bulkMethods = ref<ProcessingType[]>(['white_bars', 'mosaic']);
+const bulkReprocess = ref(false);
+const bulkPreview = ref<BulkRequeuePreview | null>(null);
+const bulkRunning = ref(false);
+const bulkStopRequested = ref(false);
+const bulkError = ref('');
+const bulkProgress = ref<{
+    visited: number; queued: number; refused: Record<string, number>; finished: boolean; stopped: boolean;
+} | null>(null);
 
 const roots = computed(() => status.value?.allowed_roots?.length ? status.value.allowed_roots : fallbackRoots);
 const scan = computed(() => status.value?.scan ?? null);
@@ -424,6 +505,56 @@ function finalizationLabel(phase: string): string {
     return labels[phase] ?? phase.replaceAll('_', ' ');
 }
 
+function previewBulk(): void {
+    bulkError.value = '';
+    bulkProgress.value = null;
+    void run(async () => {
+        bulkPreview.value = await previewBulkRequeue(selectedRoot.value, bulkScope.value);
+    });
+}
+
+// The preview fixes the population (max_id); batches page through it so a
+// long run shows progress and can stop between batches. Books already
+// queued by earlier batches stay queued when stopped.
+async function startBulk(): Promise<void> {
+    const preview = bulkPreview.value;
+    if (!preview) return;
+    const methods = methodChoices.map((item) => item.value).filter((value) => bulkMethods.value.includes(value));
+    const what = bulkAutomatic.value ? 'automatic processing'
+        : methods.map(stageLabel).join(', ') + (bulkReprocess.value ? ' (reprocess)' : '');
+    if (!window.confirm(`Queue up to ${preview.count} books in ${preview.root} for ${what}?`)) return;
+    bulkRunning.value = true;
+    bulkStopRequested.value = false;
+    bulkError.value = '';
+    const progress = { visited: 0, queued: 0, refused: {} as Record<string, number>, finished: false, stopped: false };
+    bulkProgress.value = progress;
+    let afterId = 0;
+    try {
+        while (true) {
+            const batch = await bulkRequeueBatch(
+                preview, methods, bulkAutomatic.value ? false : bulkReprocess.value, bulkAutomatic.value, afterId
+            );
+            progress.visited += batch.visited;
+            progress.queued += batch.queued;
+            for (const [reason, count] of Object.entries(batch.refused)) {
+                progress.refused[reason] = (progress.refused[reason] ?? 0) + count;
+            }
+            bulkProgress.value = { ...progress, refused: { ...progress.refused } };
+            afterId = batch.next_after_id;
+            if (batch.done) break;
+            if (bulkStopRequested.value) { progress.stopped = true; break; }
+        }
+    } catch (cause) {
+        bulkError.value = cause instanceof Error ? cause.message : 'Bulk requeue failed';
+    } finally {
+        progress.finished = true;
+        bulkProgress.value = { ...progress, refused: { ...progress.refused } };
+        bulkRunning.value = false;
+        await refresh();
+    }
+}
+
+watch([selectedRoot, bulkScope], () => { bulkPreview.value = null; bulkProgress.value = null; });
 watch(bookPath, () => { lookedUpBook.value = null; });
 
 onMounted(async () => {

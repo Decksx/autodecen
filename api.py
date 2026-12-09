@@ -1883,6 +1883,39 @@ def requeue_library_book():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
+@app.route('/api/library-backlog/queue/bulk', methods=['POST'])
+def bulk_requeue_library_books():
+    """Preview (dry_run) or apply one batch of a library-wide requeue.
+
+    The client previews first to fix the population (count and max_id), then
+    pages through it with after_id so progress is visible and stoppable.
+    """
+    blocked = _local_backlog_request()
+    if blocked:
+        return blocked
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A bulk requeue object is required"}), 400
+    try:
+        root = library_backlog.validate_root(str(data.get('root') or '').strip())
+        scope = data.get('scope')
+        for name in ('dry_run', 'automatic', 'reprocess'):
+            if not isinstance(data.get(name, name == 'dry_run'), bool):
+                raise ValueError(f'{name} must be true or false')
+        if data.get('dry_run', True):
+            return jsonify({"success": True, **library_backlog.store.bulk_requeue_preview(root, scope)})
+        automatic = data.get('automatic', False)
+        methods = [] if automatic else normalize_model_types(data.get('model_types') or [])
+        result = library_backlog.store.bulk_requeue_batch(
+            root, scope, methods, data.get('reprocess', False), automatic=automatic,
+            after_id=data.get('after_id', 0), max_id=data.get('max_id', 0),
+            limit=data.get('limit', 50),
+        )
+        return jsonify({"success": True, **result})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
 @app.route('/api/local-cbz-sources', methods=['POST'])
 def get_local_cbz_sources():
     """List local CBZ files from one or more localhost-only source paths."""

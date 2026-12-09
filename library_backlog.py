@@ -84,6 +84,21 @@ def retired_replica_path(path: str) -> bool:
                for root in (r"z:\comics", r"\\tower\media\comics"))
 
 
+_BULK_REFUSAL_REASONS = (
+    ("already recorded", "Methods already recorded"),
+    ("while it is processing", "Processing now"),
+    ("Retired Tower replica", "Retired replica"),
+    ("no longer available", "File missing"),
+    ("Sync/version-history", "History folder"),
+    ("Cannot inspect CBZ", "Unreadable archive"),
+)
+
+
+def _bulk_refusal_reason(message: str) -> str:
+    """Group single-book refusals into a few stable labels for the bulk summary."""
+    return next((label for needle, label in _BULK_REFUSAL_REASONS if needle in message), "Other")
+
+
 def _retired_book(row) -> bool:
     """Either stored field can retain an old replica path during a partial move."""
     return retired_replica_path(row["root_path"]) or retired_replica_path(row["source_path"])
@@ -1519,8 +1534,88 @@ class BacklogStore:
                 self._event(db, "queue_retry", f"Requeued {cursor.rowcount} failed job(s)")
             return cursor.rowcount
 
+    def bulk_requeue_preview(self, root_path: str, scope: str) -> dict:
+        """Count the rows a bulk requeue would visit, from the database only.
+
+        ``max_id`` fixes the population: the apply batches never go past it,
+        so books a crawl discovers mid-run are not swept into an operator's
+        bulk decision they were never counted in.
+        """
+        where, parameters = self._bulk_requeue_where(root_path, scope)
+        with self.connect() as db:
+            row = db.execute(f"SELECT COUNT(*) AS count, MAX(id) AS max_id FROM books WHERE {where}",
+                             parameters).fetchone()
+        return {"root": root_path, "scope": scope, "count": row["count"], "max_id": row["max_id"] or 0}
+
+    def bulk_requeue_batch(self, root_path: str, scope: str, selected_methods: Iterable[str],
+                           reprocess: bool = False, *, automatic: bool = False,
+                           after_id: int = 0, max_id: int = 0, limit: int = 50) -> dict:
+        """Requeue the next ``limit`` books of a previewed population.
+
+        Every book goes through ``requeue_book`` so the bulk path keeps the
+        exact single-book rules (processing/retired/missing refusals, recorded
+        tag skipping unless ``reprocess``). A refused book is counted by
+        reason and the batch continues; the client pages with ``next_after_id``.
+        """
+        for name, value in (("after_id", after_id), ("max_id", max_id), ("limit", limit)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if not 1 <= limit <= 200:
+            raise ValueError("Use a batch limit from 1 to 200")
+        if automatic and reprocess:
+            raise ValueError("Automatic processing cannot force previously applied methods")
+        selected = list(selected_methods)
+        if not automatic and not selected:
+            raise ValueError("Choose at least one decensor method")
+        where, parameters = self._bulk_requeue_where(root_path, scope)
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT id, source_path FROM books WHERE {where} AND id > ? AND id <= ? ORDER BY id LIMIT ?",
+                (*parameters, after_id, max_id, limit),
+            ).fetchall()
+        queued = 0
+        refused: dict[str, int] = {}
+        examples: list[dict] = []
+        for row in rows:
+            try:
+                self.requeue_book(row["source_path"], selected, reprocess,
+                                  automatic=automatic, record_event=False)
+                queued += 1
+            except (ValueError, OSError) as exc:
+                reason = _bulk_refusal_reason(str(exc))
+                refused[reason] = refused.get(reason, 0) + 1
+                if len(examples) < 5:
+                    examples.append({"source_path": row["source_path"], "error": str(exc)})
+        next_after_id = rows[-1]["id"] if rows else max_id
+        done = len(rows) < limit or next_after_id >= max_id
+        if queued:
+            methods = "automatic" if automatic else " -> ".join(selected)
+            with self._lock, self.connect() as db:
+                self._event(db, "bulk_requeue",
+                            f"Bulk {scope} requeue in {root_path}: queued {queued} of {len(rows)} "
+                            f"for {methods} (reprocess={reprocess})")
+        return {"visited": len(rows), "queued": queued, "refused": refused,
+                "examples": examples, "next_after_id": next_after_id, "done": done}
+
+    @staticmethod
+    def _bulk_requeue_where(root_path: str, scope: str) -> tuple[str, tuple]:
+        """Shared population filter so preview and apply can never disagree."""
+        root = str(root_path or "").strip()
+        if not root:
+            raise ValueError("Choose a library root")
+        if retired_replica_path(root):
+            raise ValueError("Retired Tower replica jobs cannot be requeued; crawl X:\\comix instead")
+        if scope == "completed":
+            return "root_path = ? COLLATE NOCASE AND state = 'completed'", (root,)
+        if scope == "all":
+            # Held rows are an operator's explicit decision and processing
+            # rows belong to the worker; neither is swept by a bulk requeue.
+            return "root_path = ? COLLATE NOCASE AND state NOT IN ('processing', 'held')", (root,)
+        raise ValueError("Scope must be 'completed' or 'all'")
+
     def requeue_book(self, source_path: str, selected_methods: Iterable[str],
-                     reprocess: bool = False, *, automatic: bool = False) -> list[str]:
+                     reprocess: bool = False, *, automatic: bool = False,
+                     record_event: bool = True) -> list[str]:
         """Queue one known book for missing methods or an explicit repeat run."""
         source = os.path.abspath(source_path)
         with self.connect() as db:
@@ -1577,9 +1672,12 @@ class BacklogStore:
                     (row["id"], stage, now),
                 )
             db.execute("DELETE FROM book_phases WHERE book_id=?", (row["id"],))
-            self._event(db, "manual_requeue",
-                        f"Queued {source} for {' -> '.join(sequence)} (reprocess={reprocess}, automatic={automatic})",
-                        book_id=row["id"])
+            # A bulk run writes one summary event per batch instead, so a
+            # library-wide requeue does not add tens of thousands of rows.
+            if record_event:
+                self._event(db, "manual_requeue",
+                            f"Queued {source} for {' -> '.join(sequence)} (reprocess={reprocess}, automatic={automatic})",
+                            book_id=row["id"])
         return sequence
 
     def list_queue_books(self, *, state: str = "queued", query: str = "",
