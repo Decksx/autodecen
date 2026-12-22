@@ -2,11 +2,12 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>Camelia: manual bar review</title>
 <style>
   :root { color-scheme: dark; --bg:#15171c; --panel:#1e2128; --line:#333845; --text:#e6e8ee; --dim:#9aa1b2; --accent:#e5484d; --ok:#46a758; }
   * { box-sizing: border-box; }
-  body { margin:0; font:14px system-ui, sans-serif; background:var(--bg); color:var(--text); display:grid; grid-template-columns: 300px 1fr; height:100vh; }
+  body { margin:0; font:14px system-ui, sans-serif; background:var(--bg); color:var(--text); display:grid; grid-template-columns: 300px 1fr; height:100vh; height:100dvh; overflow:hidden; }
   aside { border-right:1px solid var(--line); overflow:auto; background:var(--panel); }
   aside h1 { font-size:15px; margin:12px; }
   aside .hint { color:var(--dim); margin:0 12px 8px; font-size:12px; }
@@ -14,58 +15,79 @@
   #books button { display:block; width:100%; text-align:left; background:none; border:0; border-top:1px solid var(--line); color:var(--text); padding:8px 12px; cursor:pointer; font-size:13px; }
   #books button:hover, #books button[aria-current="true"] { background:#2a2f3a; }
   #books .state { color:var(--dim); font-size:11px; display:block; }
-  main { display:grid; grid-template-rows:auto 1fr auto; min-width:0; }
+  main { display:grid; grid-template-rows:auto 1fr auto; min-width:0; min-height:0; }
   .bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:8px; border-bottom:1px solid var(--line); background:var(--panel); }
-  .bar button, .bar select, .bar input[type=number] { background:#2a2f3a; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:5px 9px; font-size:13px; }
+  .bar button, .bar input[type=number] { background:#2a2f3a; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:5px 9px; font-size:13px; }
   .bar button[aria-pressed="true"] { border-color:var(--accent); color:#fff; background:#3a2326; }
   .bar button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
   .bar button:disabled { opacity:.45; }
   .sep { width:1px; height:22px; background:var(--line); margin:0 4px; }
-  #stage { position:relative; overflow:auto; display:flex; justify-content:center; align-items:flex-start; padding:10px; }
-  #wrap { position:relative; }
+  #books-toggle { display:none; }
+  /* The stage handles every touch itself: fingers pan and pinch, the pen draws.
+     Leaving the browser's own gestures on would scroll the page mid-stroke. */
+  #stage { position:relative; overflow:auto; padding:10px; touch-action:none; min-height:0; }
+  #wrap { position:relative; margin:0 auto; }
   #wrap canvas { position:absolute; left:0; top:0; width:100%; height:100%; }
-  #wrap #page { position:static; display:block; }
   #mask { opacity:.5; cursor:crosshair; }
   #suggest { opacity:.35; pointer-events:none; }
-  #snap { opacity:.65; pointer-events:none; }
+  #snap { opacity:.75; pointer-events:none; }
   footer { padding:6px 10px; border-top:1px solid var(--line); color:var(--dim); font-size:12px; display:flex; gap:16px; flex-wrap:wrap; }
   #status { color:var(--text); }
-  .flag { color:#f5a524; }
-  .nothing { color:var(--ok); }
+  /* Phone or tablet: bigger targets, and the book list folds away. */
+  @media (pointer: coarse) {
+    .bar button, .bar input[type=number] { min-height:40px; font-size:15px; }
+    .bar label { font-size:15px; }
+    .keys { display:none; }
+  }
+  @media (max-width: 900px) {
+    body { grid-template-columns: 1fr; }
+    aside { position:fixed; inset:0 15% 0 0; z-index:10; display:none; box-shadow: 0 0 40px #000; }
+    body.books-open aside { display:block; }
+    #books-toggle { display:inline-block; }
+    .sep { display:none; }
+  }
 </style>
 </head>
 <body>
 <aside>
   <h1>Manual bar review</h1>
-  <p class="hint">Books set aside because the detector flagged bars on black-and-white pages. Brush over real bars only; Submit repairs just those areas.</p>
+  <p class="hint">Books set aside because the detector flagged bars on black-and-white pages. Mark real bars only; Submit repairs just those areas.</p>
   <label><input type="checkbox" id="hide-done" checked> Hide reviewed books</label>
   <div id="books" role="list"></div>
 </aside>
 <main>
   <div class="bar" role="toolbar" aria-label="Review tools">
-    <button id="prev" title="Previous page (Left arrow)">&larr; Page</button>
+    <button id="books-toggle">Books</button>
+    <button id="prev" title="Previous page (Left arrow)">&larr;</button>
     <span id="pageno">No book open</span>
-    <button id="next" title="Next page (Right arrow)">Page &rarr;</button>
-    <label><input type="checkbox" id="flagged-only" checked> Flagged pages only</label>
+    <button id="next" title="Next page (Right arrow)">&rarr;</button>
+    <label><input type="checkbox" id="flagged-only" checked> Flagged only</label>
     <span class="sep"></span>
     <button id="tool-brush" aria-pressed="true" title="Brush (B)">Brush</button>
+    <button id="tool-lasso" aria-pressed="false" title="Lasso: draw a loop, the inside is marked (L)">Lasso</button>
     <button id="tool-box" aria-pressed="false" title="Box (X)">Box</button>
-    <button id="tool-erase" aria-pressed="false" title="Eraser (E)">Eraser</button>
-    <label>Size <input type="number" id="size" min="4" max="400" value="40" style="width:64px"></label>
+    <button id="tool-erase" aria-pressed="false" title="Eraser (E); the S Pen button also erases">Eraser</button>
+    <label>Size <input type="number" id="size" min="2" max="400" value="24" style="width:64px"></label>
+    <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
     <span class="sep"></span>
-    <button id="suggest-btn" title="Ask Er0mangaSeg to mark likely bars on the flagged pages">Get suggestions</button>
-    <button id="use-suggest" title="Copy the suggestion (blue) into your mask">Use suggestion</button>
-    <button id="clear" title="Clear this page's mask">Clear page</button>
+    <button id="zoom-out" title="Zoom out (-)">&minus;</button>
+    <button id="zoom-fit" title="Fit the page (0)">Fit</button>
+    <button id="zoom-in" title="Zoom in (+)">+</button>
+    <span class="sep"></span>
+    <button id="suggest-btn" title="Ask Er0mangaSeg to mark likely bars on the flagged pages">Suggest</button>
+    <button id="use-suggest" title="Copy the suggestion (blue) into your marks">Use suggestion</button>
+    <button id="clear" title="Clear this page's marks">Clear page</button>
     <button id="nothing" aria-pressed="false" title="Reviewed: no bars on this page (N)">Nothing here</button>
     <span class="sep"></span>
-    <label><input type="checkbox" id="snap-on" checked> Snap to bar</label>
-    <button id="preview-snap" title="Show (green) what Snap keeps from your brush on this page">Preview snap</button>
+    <label><input type="checkbox" id="snap-on" checked> Snap</label>
+    <button id="preview-snap" title="Show (green) what Snap keeps from your marks on this page">Preview snap</button>
+    <label><input type="checkbox" id="finger-draws"> Finger draws</label>
     <span class="sep"></span>
     <button id="submit" class="primary">Submit book</button>
   </div>
-  <div id="stage"><div id="wrap"><canvas id="page"></canvas><canvas id="suggest"></canvas><canvas id="snap"></canvas><canvas id="mask"></canvas></div></div>
-  <footer><span id="status" role="status">Pick a book on the left.</span><span id="summary"></span>
-    <span>Keys: &larr;/&rarr; page, B brush, X box, E eraser, N nothing here, [ ] size, Ctrl+Z undo</span></footer>
+  <div id="stage"><div id="wrap"><canvas id="page"></canvas><canvas id="suggest"></canvas><canvas id="mask"></canvas><canvas id="snap"></canvas></div></div>
+  <footer><span id="status" role="status">Pick a book.</span><span id="summary"></span>
+    <span class="keys">Keys: &larr;/&rarr; page, B brush, L lasso, X box, E eraser, N nothing here, [ ] size, +/- zoom, 0 fit, Ctrl+Z undo</span></footer>
 </main>
 <script>
 "use strict";
@@ -78,14 +100,20 @@ const api = async (method, path, body) => {
   return data;
 };
 const status = (text) => { $("status").textContent = text; };
+const coarse = matchMedia("(pointer: coarse)").matches;
+const UNDO_LIMIT = coarse ? 6 : 20;   // each step is a full-page bitmap; phones have less memory
+const MARK = "rgb(229,72,77)";
 
 let books = [], book = null, pages = [], view = [], pos = 0, tool = "brush";
 // Per page index: { mask: dataURL|null, nothing: bool }. Masks live as small
 // PNG data URLs (mostly transparent), not canvases, to keep memory flat.
 let marks = {};
 let undo = [];
+let zoom = 1;          // 1 = whole page fits the stage
 const pageCanvas = $("page"), maskCanvas = $("mask"), suggestCanvas = $("suggest"), snapCanvas = $("snap");
 const mctx = maskCanvas.getContext("2d");
+const sctx = snapCanvas.getContext("2d");
+const stage = $("stage"), wrap = $("wrap");
 
 function text(el, value) { el.textContent = value; return el; }
 
@@ -116,6 +144,7 @@ function renderBooks() {
 
 async function openBook(id) {
   if (book && Object.keys(marks).length && !confirm("Leave this book? Unsubmitted marks will be lost.")) return;
+  document.body.classList.remove("books-open");
   status("Loading book…");
   book = await api("GET", `/api/manual-review/books/${id}`);
   pages = book.pages;
@@ -154,11 +183,12 @@ async function showPage() {
   if (!book || !view.length) { $("pageno").textContent = "No pages"; return; }
   const index = view[pos];
   const meta = pages[index];
-  $("pageno").textContent = `Page ${index + 1} of ${pages.length}${meta.flagged ? " (flagged)" : ""}  [${pos + 1}/${view.length} shown]`;
+  $("pageno").textContent = `${index + 1}/${pages.length}${meta.flagged ? " flagged" : ""} [${pos + 1}/${view.length}]`;
   const img = await loadImage(`/api/manual-review/books/${book.id}/pages/${index}`);
   for (const c of [pageCanvas, maskCanvas, suggestCanvas, snapCanvas]) { c.width = img.naturalWidth; c.height = img.naturalHeight; }
   pageCanvas.getContext("2d").drawImage(img, 0, 0);
-  fitToStage();
+  zoom = 1;
+  layout();
   undo = [];
   const m = marks[index];
   if (m && m.mask) mctx.drawImage(await loadImage(m.mask), 0, 0);
@@ -166,12 +196,31 @@ async function showPage() {
   if (book.suggestions.ready.includes(index)) await drawSuggestion(index);
 }
 
-function fitToStage() {
-  const stage = $("stage");
-  const scale = Math.min(1, (stage.clientHeight - 20) / pageCanvas.height, (stage.clientWidth - 20) / pageCanvas.width);
-  $("wrap").style.width = `${pageCanvas.width * scale}px`;
-  $("wrap").style.height = `${pageCanvas.height * scale}px`;
-  pageCanvas.style.width = "100%";
+function fitScale() {
+  return Math.min((stage.clientHeight - 20) / pageCanvas.height, (stage.clientWidth - 20) / pageCanvas.width);
+}
+
+// Size the page at fit x zoom. When an anchor is given (a point on screen),
+// the page point under it stays under it, which is what makes pinch feel right.
+function layout(anchor) {
+  if (!pageCanvas.width) return;
+  const before = wrap.getBoundingClientRect();
+  const fx = anchor ? (anchor.x - before.left) / before.width : 0;
+  const fy = anchor ? (anchor.y - before.top) / before.height : 0;
+  const scale = fitScale() * zoom;
+  wrap.style.width = `${pageCanvas.width * scale}px`;
+  wrap.style.height = `${pageCanvas.height * scale}px`;
+  if (anchor) {
+    const after = wrap.getBoundingClientRect();
+    stage.scrollLeft += after.left + fx * after.width - anchor.x;
+    stage.scrollTop += after.top + fy * after.height - anchor.y;
+  }
+}
+
+function setZoom(value, anchor) {
+  zoom = Math.max(1, Math.min(12, value));
+  if (!anchor) { const r = stage.getBoundingClientRect(); anchor = { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }
+  layout(anchor);
 }
 
 async function drawSuggestion(index) {
@@ -197,36 +246,133 @@ function toPage(event) {
   return { x: (event.clientX - r.left) * maskCanvas.width / r.width, y: (event.clientY - r.top) * maskCanvas.height / r.height };
 }
 
-let drawing = null;
-maskCanvas.addEventListener("pointerdown", (e) => {
-  if (!book) return;
-  maskCanvas.setPointerCapture(e.pointerId);
+function pushUndo() {
   undo.push(mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height));
-  if (undo.length > 20) undo.shift();
-  const p = toPage(e);
-  drawing = { start: p, last: p, snapshot: undo[undo.length - 1] };
-  snapCanvas.getContext("2d").clearRect(0, 0, snapCanvas.width, snapCanvas.height);
-  if (tool !== "box") stroke(p, p);
-});
-maskCanvas.addEventListener("pointermove", (e) => {
-  if (!drawing) return;
-  const p = toPage(e);
-  if (tool === "box") {
-    mctx.putImageData(drawing.snapshot, 0, 0);
-    mctx.fillStyle = "rgb(229,72,77)";
-    mctx.fillRect(Math.min(drawing.start.x, p.x), Math.min(drawing.start.y, p.y), Math.abs(p.x - drawing.start.x), Math.abs(p.y - drawing.start.y));
-  } else {
-    stroke(drawing.last, p);
-  }
-  drawing.last = p;
-});
-maskCanvas.addEventListener("pointerup", () => { if (drawing) { drawing = null; markNotNothing(); saveCurrent(); } });
+  if (undo.length > UNDO_LIMIT) undo.shift();
+}
 
-function stroke(a, b) {
-  mctx.globalCompositeOperation = tool === "erase" ? "destination-out" : "source-over";
-  mctx.strokeStyle = "rgb(229,72,77)";
-  mctx.lineWidth = Number($("size").value) * (maskCanvas.width / maskCanvas.getBoundingClientRect().width);
+// ---- input: pen and mouse draw; fingers pan and pinch (unless "Finger draws").
+let drawing = null;
+const touches = new Map();   // pointerId -> last {x, y}, for fingers that navigate
+let pinch = null;
+let penSeen = false;
+
+function draws(e) {
+  if (e.pointerType === "touch") return $("finger-draws").checked && !penSeen && touches.size === 0;
+  return e.button === 0 || e.pointerType === "pen";
+}
+
+// The S Pen side button arrives as the secondary button (2), some pens use the
+// eraser end (32). Either one erases for that stroke.
+function strokeTool(e) {
+  return (e.buttons & 2) || (e.buttons & 32) ? "erase" : tool;
+}
+
+// Capture keeps a stroke going when the pen leaves the page area; if a browser
+// refuses it, the stroke simply ends at the edge, so a failure is ignored.
+function capture(e) { try { stage.setPointerCapture(e.pointerId); } catch (_) { /* see above */ } }
+
+stage.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "pen") penSeen = true;
+  if (!book) return;
+  if (!draws(e)) {
+    if (e.pointerType !== "touch") return;
+    capture(e);
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touches.size === 2) {
+      const [a, b] = [...touches.values()];
+      pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y), zoom };
+    }
+    return;
+  }
+  e.preventDefault();
+  capture(e);
+  pushUndo();
+  const p = toPage(e);
+  drawing = { id: e.pointerId, tool: strokeTool(e), start: p, last: p, points: [p] };
+  sctx.clearRect(0, 0, snapCanvas.width, snapCanvas.height);
+  if (drawing.tool === "brush" || drawing.tool === "erase") stroke(drawing.tool, p, p);
+});
+
+stage.addEventListener("pointermove", (e) => {
+  if (touches.has(e.pointerId)) {
+    const last = touches.get(e.pointerId);
+    const now = { x: e.clientX, y: e.clientY };
+    touches.set(e.pointerId, now);
+    if (touches.size === 1) { stage.scrollLeft -= now.x - last.x; stage.scrollTop -= now.y - last.y; }
+    else if (touches.size === 2 && pinch) {
+      const [a, b] = [...touches.values()];
+      setZoom(pinch.zoom * Math.hypot(a.x - b.x, a.y - b.y) / pinch.dist, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    }
+    return;
+  }
+  if (!drawing || e.pointerId !== drawing.id) return;
+  // A pen reports many samples per frame; using all of them keeps curves smooth.
+  const samples = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  for (const sample of samples.length ? samples : [e]) {
+    const p = toPage(sample);
+    if (drawing.tool === "brush" || drawing.tool === "erase") stroke(drawing.tool, drawing.last, p);
+    else drawing.points.push(p);
+    drawing.last = p;
+  }
+  if (drawing.tool === "box" || drawing.tool === "lasso") preview();
+});
+
+function endPointer(e) {
+  if (touches.delete(e.pointerId)) { if (touches.size < 2) pinch = null; return; }
+  if (!drawing || e.pointerId !== drawing.id) return;
+  if (drawing.tool === "box" || drawing.tool === "lasso") {
+    sctx.clearRect(0, 0, snapCanvas.width, snapCanvas.height);
+    mctx.fillStyle = MARK;
+    mctx.beginPath();
+    shape(mctx);
+    mctx.fill();
+  }
+  drawing = null;
+  markNotNothing();
+  saveCurrent();
+}
+stage.addEventListener("pointerup", endPointer);
+stage.addEventListener("pointercancel", endPointer);
+stage.addEventListener("contextmenu", (e) => e.preventDefault());   // pen button must not open a menu
+stage.addEventListener("wheel", (e) => {
+  if (!e.ctrlKey || !book) return;
+  e.preventDefault();
+  setZoom(zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), { x: e.clientX, y: e.clientY });
+}, { passive: false });
+
+function shape(ctx) {
+  if (drawing.tool === "box") {
+    const s = drawing.start, l = drawing.last;
+    ctx.rect(Math.min(s.x, l.x), Math.min(s.y, l.y), Math.abs(l.x - s.x), Math.abs(l.y - s.y));
+  } else {
+    drawing.points.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+    ctx.closePath();
+  }
+}
+
+// Box and lasso outlines are drawn on the top layer while dragging, and only
+// filled into the marks on release, so dragging never repaints the mask.
+function preview() {
+  sctx.clearRect(0, 0, snapCanvas.width, snapCanvas.height);
+  sctx.strokeStyle = "#ffd60a";
+  sctx.lineWidth = 2 * displayRatio();
+  sctx.fillStyle = "rgba(229,72,77,.35)";
+  sctx.beginPath();
+  shape(sctx);
+  sctx.fill();
+  sctx.stroke();
+}
+
+function displayRatio() { return maskCanvas.width / maskCanvas.getBoundingClientRect().width; }
+
+function stroke(kind, a, b) {
+  mctx.globalCompositeOperation = kind === "erase" ? "destination-out" : "source-over";
+  mctx.strokeStyle = MARK;
+  // Size is in screen pixels, so zooming in gives a finer brush on the page.
+  mctx.lineWidth = Number($("size").value) * displayRatio();
   mctx.lineCap = "round";
+  mctx.lineJoin = "round";
   mctx.beginPath(); mctx.moveTo(a.x, a.y); mctx.lineTo(b.x, b.y); mctx.stroke();
   mctx.globalCompositeOperation = "source-over";
 }
@@ -239,7 +385,13 @@ function markNotNothing() {
 
 function setTool(name) {
   tool = name;
-  for (const t of ["brush", "box", "erase"]) $(`tool-${t}`).setAttribute("aria-pressed", String(t === name));
+  for (const t of ["brush", "lasso", "box", "erase"]) $(`tool-${t}`).setAttribute("aria-pressed", String(t === name));
+}
+
+function undoLast() {
+  if (!undo.length) return;
+  mctx.putImageData(undo.pop(), 0, 0);
+  saveCurrent();
 }
 
 async function go(delta) {
@@ -255,14 +407,17 @@ function updateSummary() {
   $("summary").textContent = book ? `${marked} page(s) marked, ${none} marked "nothing here"` : "";
 }
 
+$("books-toggle").addEventListener("click", () => document.body.classList.toggle("books-open"));
 $("prev").addEventListener("click", () => go(-1));
 $("next").addEventListener("click", () => go(1));
 $("flagged-only").addEventListener("change", async () => { saveCurrent(); buildView(); pos = 0; await showPage(); });
 $("hide-done").addEventListener("change", renderBooks);
-$("tool-brush").addEventListener("click", () => setTool("brush"));
-$("tool-box").addEventListener("click", () => setTool("box"));
-$("tool-erase").addEventListener("click", () => setTool("erase"));
-$("clear").addEventListener("click", () => { undo.push(mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height)); mctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height); saveCurrent(); });
+for (const t of ["brush", "lasso", "box", "erase"]) $(`tool-${t}`).addEventListener("click", () => setTool(t));
+$("undo").addEventListener("click", undoLast);
+$("zoom-in").addEventListener("click", () => setZoom(zoom * 1.5));
+$("zoom-out").addEventListener("click", () => setZoom(zoom / 1.5));
+$("zoom-fit").addEventListener("click", () => { zoom = 1; layout(); });
+$("clear").addEventListener("click", () => { pushUndo(); mctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height); saveCurrent(); });
 $("nothing").addEventListener("click", () => {
   const index = view[pos];
   const on = !(marks[index] && marks[index].nothing);
@@ -273,7 +428,7 @@ $("nothing").addEventListener("click", () => {
 });
 $("use-suggest").addEventListener("click", () => {
   if (!book) return;
-  undo.push(mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height));
+  pushUndo();
   const s = suggestCanvas.getContext("2d").getImageData(0, 0, suggestCanvas.width, suggestCanvas.height);
   const m = mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height);
   for (let i = 0; i < s.data.length; i += 4) if (s.data[i + 3]) { m.data[i] = 229; m.data[i + 1] = 72; m.data[i + 2] = 77; m.data[i + 3] = 255; }
@@ -299,10 +454,10 @@ async function pollSuggestions() {
 $("preview-snap").addEventListener("click", async () => {
   saveCurrent();
   const m = marks[view[pos]];
-  if (!m || !m.mask) { status("Brush something on this page first."); return; }
+  if (!m || !m.mask) { status("Mark something on this page first."); return; }
   const r = await api("POST", `/api/manual-review/books/${book.id}/tighten`, { index: view[pos], mask: m.mask });
   tint(snapCanvas, await loadImage(r.mask), [70, 200, 90]);
-  status(r.snapped ? "Green: the part of your brush that Submit will repair (Snap on)." : "Snap found no solid bar here, so your whole brush will be used.");
+  status(r.snapped ? "Green: the part of your marks that Submit will repair (Snap on)." : "Snap found no solid bar here, so all of your marks will be used.");
 });
 $("submit").addEventListener("click", async () => {
   if (!book) return;
@@ -342,14 +497,18 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "ArrowLeft") go(-1);
   else if (e.key === "ArrowRight") go(1);
   else if (e.key === "b") setTool("brush");
+  else if (e.key === "l") setTool("lasso");
   else if (e.key === "x") setTool("box");
   else if (e.key === "e") setTool("erase");
   else if (e.key === "n") $("nothing").click();
-  else if (e.key === "[") $("size").value = Math.max(4, Number($("size").value) - 8);
-  else if (e.key === "]") $("size").value = Math.min(400, Number($("size").value) + 8);
-  else if (e.key === "z" && (e.ctrlKey || e.metaKey) && undo.length) { mctx.putImageData(undo.pop(), 0, 0); saveCurrent(); }
+  else if (e.key === "[") $("size").value = Math.max(2, Number($("size").value) - 4);
+  else if (e.key === "]") $("size").value = Math.min(400, Number($("size").value) + 4);
+  else if (e.key === "+" || e.key === "=") setZoom(zoom * 1.5);
+  else if (e.key === "-") setZoom(zoom / 1.5);
+  else if (e.key === "0") { zoom = 1; layout(); }
+  else if (e.key === "z" && (e.ctrlKey || e.metaKey)) undoLast();
 });
-window.addEventListener("resize", () => { if (book) fitToStage(); });
+window.addEventListener("resize", () => { if (book) layout(); });
 loadBooks().catch((err) => status(`Couldn't load the book list: ${err.message}`));
 </script>
 </body>
