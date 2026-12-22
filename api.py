@@ -78,6 +78,21 @@ class ProcessingCancelled(RuntimeError):
     pass
 
 
+class ChangeGuardHeld(RuntimeError):
+    """A rebuilt archive was refused before install because it changed too much.
+
+    The bar segmentation models misread dark clothing, faces and shadows as
+    censor bars on uncensored pages (2026-12-21: a forced run repainted a
+    median 94% of pages in 468 books). Real bar removal touches a minority of
+    a book's pages, so a bar pass that changes most of them is held for review
+    with the original left in place, instead of being installed.
+    ``hold_for_review`` lets the backlog worker recognise it without importing
+    this module.
+    """
+
+    hold_for_review = True
+
+
 def normalize_model_types(model_types):
     """Validate an ordered model sequence and remove repeated stages."""
     if isinstance(model_types, str):
@@ -718,6 +733,13 @@ def _verify_rebuilt_archive(source_archive, rebuilt_archive, page_indices, resul
 CHANGED_PIXEL_THRESHOLD = 48
 # A page counts as changed when at least this many pixels were edited.
 CHANGED_PAGE_MIN_PIXELS = 64
+# Bar passes whose visibly changed pages exceed this share of the whole book
+# are held instead of installed. Measured 2026-12-21 on pages_changed /
+# archive_page_count: automatic (detector-gated) bar runs had a median of
+# about 5% (58 books), the forced run that damaged books a median of 94%
+# (423 of 468 books above 50%).
+BAR_HOLD_CHANGED_FRACTION = 0.5
+BAR_MODEL_TYPES = frozenset({"black_bars", "transparent_black", "white_bars"})
 
 
 def _page_visibly_changed(before_bytes, after_bytes):
@@ -732,6 +754,24 @@ def _page_visibly_changed(before_bytes, after_bytes):
         lambda value: 255 if value > CHANGED_PIXEL_THRESHOLD else 0
     )
     return mask.histogram()[255] >= CHANGED_PAGE_MIN_PIXELS
+
+
+def check_bar_change_guard(methods, pages_changed, total_pages,
+                           limit=None):
+    """Raise ChangeGuardHeld when a bar pass changed too much of the book.
+
+    Runs after the rebuilt archive is counted and before the original is
+    backed up or replaced, so a held book is never touched. Mosaic-only runs
+    are exempt: they were not part of the failure and their changes are small.
+    """
+    limit = BAR_HOLD_CHANGED_FRACTION if limit is None else limit
+    if not BAR_MODEL_TYPES.intersection(methods or ()) or total_pages <= 0:
+        return
+    if pages_changed / total_pages > limit:
+        raise ChangeGuardHeld(
+            f"Held for review: bar pass changed {pages_changed} of {total_pages} pages "
+            f"(over {limit:.0%}); original left unchanged"
+        )
 
 
 def count_changed_pages(source_archive, rebuilt_archive, page_indices, results):
@@ -848,6 +888,12 @@ def create_processed_cbz(results, archive_context, session_id):
             filesystem_path(source_archive), filesystem_path(temporary_path), page_indices, results
         )
         job_log(session_id, 'METADATA', f"{pages_changed} of {len(results)} processed page(s) visibly changed")
+        if output_mode == "replace":
+            # Only replace mode overwrites the library copy; copy and suffix
+            # outputs leave the original beside the result for comparison.
+            check_bar_change_guard(
+                archive_context.get("completed_methods", ()), pages_changed, len(page_indices)
+            )
 
         with timed_job_step(session_id, 'comicinfo_tagging', 'ComicInfo.xml tagging'):
             tag_result = add_uncensored_tag(
@@ -1253,6 +1299,12 @@ def process_images_thread(
         except ProcessingCancelled:
             process_status[session_id] = "cancelled"
             job_log(session_id, 'CANCEL', 'Active processing stopped at a safe boundary')
+        except ChangeGuardHeld as e:
+            # Kept apart from "error" so the backlog skips the book in place
+            # rather than quarantining it as a failure.
+            process_status[session_id] = "held"
+            app.config[f"held_{session_id}"] = str(e)
+            job_log(session_id, 'HOLD', str(e))
         except Exception as e:
             app.logger.exception(
                 f"Thread error for session {session_id}: {e}"
@@ -1285,6 +1337,10 @@ def process_images_thread(
 
     if process_status.get(session_id) == 'cancelled':
         job_log(session_id, 'CANCEL', 'Job cancelled')
+    elif process_status.get(session_id) == 'held':
+        with backlog_runtime_lock:
+            finalizing_sessions.discard(session_id)
+        job_log(session_id, 'HOLD', 'Job held for review; original left unchanged')
     elif succeeded:
         with backlog_runtime_lock:
             finalizing_sessions.discard(session_id)
@@ -1420,6 +1476,8 @@ def process_cbz_archive_sync(
             context,
             page_method_sequence=page_method_sequence,
         )
+        if process_status.get(session_id) == "held":
+            raise ChangeGuardHeld(app.config.pop(f"held_{session_id}", "Held for review"))
         if process_status.get(session_id) != "completed":
             messages = []
             while not process_logs[session_id].empty():

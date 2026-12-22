@@ -13,6 +13,7 @@ import json
 import logging
 import ntpath
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -47,6 +48,34 @@ EXCLUDED_DIRECTORY_NAMES = frozenset({
 })
 DEFAULT_SEQUENCE = ("black_bars", "transparent_black", "white_bars", "mosaic")
 BAR_METHODS = DEFAULT_SEQUENCE[:3]
+# Art styles the bar segmentation models misread (2026-12-21: 3D renders and AI
+# images had clothing, faces and shadows repainted). Compared after removing
+# "other:"/"tag:"/"parody:" prefixes, quotes and the trailing "◊" some
+# sources add, so "Other: AI Generated" matches while "Character: Ai
+# Hayasaka" and "Not AI Generated" do not.
+BAR_EXCLUDED_STYLE_TAGS = frozenset({
+    "3d", "3d comics", "3d imageset", "3d art", "comic 3d",
+    "ai", "ai gen", "ai generated", "ai porn", "ai art", "ai slop", "western ai",
+    "western cg", "koikatsu",
+})
+_STYLE_TAG_PREFIX = re.compile(r"^(?:other|tag|parody)\s*:\s*")
+
+
+def bar_excluded_style_tag(metadata_tags) -> str | None:
+    """Return the first tag that marks a book as 3D/AI art, or None.
+
+    Accepts the JSON list stored in books.metadata_tags (or a list). Unreadable
+    tag data counts as no tag, so a parse problem never blocks processing.
+    """
+    try:
+        tags = json.loads(metadata_tags) if isinstance(metadata_tags, str) else (metadata_tags or [])
+    except ValueError:
+        return None
+    for raw in tags:
+        tag = _STYLE_TAG_PREFIX.sub("", str(raw).casefold().strip()).strip(" \"'◊")
+        if tag in BAR_EXCLUDED_STYLE_TAGS:
+            return str(raw)
+    return None
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".tif", ".tiff"})
 QUEUE_PRIORITY_VERSION = 3
 DEFER_PAGE_COUNT = 350
@@ -2483,6 +2512,20 @@ class LibraryBacklog:
                     if not self._quarantine_failed_job(job, error):
                         return
                     continue
+            excluded_tag = bar_excluded_style_tag(job.get("metadata_tags"))
+            if excluded_tag and set(BAR_METHODS).intersection(sequence):
+                # The bar segmentation models were trained on drawn Japanese
+                # pages; on 3D renders and AI images they repaint clothing,
+                # faces and shadows. Drop the bar passes for tagged books and
+                # skip the book if nothing else is left to run.
+                remaining = [method for method in sequence if method not in BAR_METHODS]
+                if not remaining:
+                    self.store.skip_job(
+                        book_id,
+                        f"Bar methods skipped: tagged '{excluded_tag}' (3D/AI art); left unchanged",
+                    )
+                    continue
+                sequence = remaining
             if self._finish_cancellation(job):
                 continue
             if self.backup_callback is not None:
@@ -2538,6 +2581,12 @@ class LibraryBacklog:
                 if self._finish_cancellation(job):
                     continue
                 if self._skip_if_source_removed(job, "Source disappeared during processing"):
+                    continue
+                if getattr(exc, "hold_for_review", False):
+                    # The change guard refused the rebuilt archive before
+                    # install. The original is intact and in place, so this is
+                    # a review item, not a failure to retry or quarantine.
+                    self.store.skip_job(book_id, str(exc))
                     continue
                 LOGGER.exception("Backlog job failed for %s", job["source_path"])
                 if not self._quarantine_failed_job(job, f"{type(exc).__name__}: {exc}"):
