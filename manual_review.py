@@ -267,6 +267,7 @@ def list_books():
             "id": row["id"], "path": row["source_path"], "name": os.path.basename(row["source_path"]),
             "state": row["state"], "last_error": row["last_error"],
             "review": review["status"] if review else None,
+            "reviewed_at": review["submitted_at"] if review else None,
         })
     return jsonify({"books": books})
 
@@ -294,6 +295,22 @@ def book_detail(book_id: int):
             if os.path.isdir(suggestions) else [],
         },
     })
+
+
+@blueprint.route("/api/manual-review/books/<int:book_id>/review-masks/<int:index>", methods=["GET"])
+def review_mask(book_id: int, index: int):
+    """The marks saved by this book's last review for one page, as a 0/255 PNG.
+
+    Lets a reopened book show what was marked (and so what was repaired) last
+    time. Served by page index; the saved file path never leaves the server.
+    """
+    if not _read_allowed():
+        return _refused()
+    review = _load_review(book_id)
+    entry = next((page for page in (review or {}).get("pages", {}).values() if page.get("index") == index), None)
+    if entry is None or not os.path.isfile(entry["mask"]):
+        return jsonify({"error": "No saved marks for this page"}), 404
+    return send_file(entry["mask"], mimetype="image/png", max_age=0)
 
 
 @blueprint.route("/api/manual-review/books/<int:book_id>/pages/<int:index>", methods=["GET"])
