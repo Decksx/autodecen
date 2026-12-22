@@ -191,7 +191,7 @@ def run_mosaic(input_dir, output_dir, workspace_root):
 
 def main():
     parser = argparse.ArgumentParser(description="Pipeline to connect segmentation and inpainting.")
-    parser.add_argument("--model_type", required=True, choices=["black_bars", "white_bars", "transparent_black", "mosaic"],
+    parser.add_argument("--model_type", required=True, choices=["black_bars", "white_bars", "transparent_black", "mosaic", "manual_bars"],
                         help="Model type for segmentation.")
     parser.add_argument("--clean_temp", action="store_true", 
                         help="Delete temporary files after processing is complete.")
@@ -224,18 +224,31 @@ def main():
         print("Processing complete!")
         return 0
 
-    # Run segmentation
-    segmentation_success = run_segmentation(
-        model_type=args.model_type,
-        segmentation_script=os.path.join(workspace_root, "smp-segmentation", "run_segmentation.py"),
-        input_dir=camelia_input,
-        output_dir=camelia_temp,
-        workspace_root=workspace_root
-    )
+    if args.model_type == "manual_bars":
+        # Hand-marked bars: the caller (Camelia's manual review) has already
+        # written each page as PNG to <temp>/images and the reviewer's mask,
+        # same file name, to <temp>/masks. Segmentation is skipped on purpose:
+        # running it here would add the very detections the reviewer rejected.
+        images_dir = os.path.join(camelia_temp, "images")
+        masks_dir = os.path.join(camelia_temp, "masks")
+        images = sorted(os.listdir(images_dir)) if os.path.isdir(images_dir) else []
+        masks = sorted(os.listdir(masks_dir)) if os.path.isdir(masks_dir) else []
+        if not images or images != masks:
+            print("Manual bars need one mask per page in temp/images and temp/masks. Exiting pipeline.", flush=True)
+            return 1
+    else:
+        # Run segmentation
+        segmentation_success = run_segmentation(
+            model_type=args.model_type,
+            segmentation_script=os.path.join(workspace_root, "smp-segmentation", "run_segmentation.py"),
+            input_dir=camelia_input,
+            output_dir=camelia_temp,
+            workspace_root=workspace_root
+        )
 
-    if not segmentation_success:
-        print("Segmentation failed. Exiting pipeline.", flush=True)
-        return 1
+        if not segmentation_success:
+            print("Segmentation failed. Exiting pipeline.", flush=True)
+            return 1
 
     # Run inpainting
     inpainting_success = run_inpainting(
