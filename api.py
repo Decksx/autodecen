@@ -1852,7 +1852,7 @@ library_backlog = LibraryBacklog(
 )
 # Manual bar review page (manual_review.py): set-aside B&W books, marked by hand.
 manual_review.configure(
-    backlog=library_backlog, state_dir=BACKLOG_STATE_DIR, is_local=request_is_local,
+    backlog=library_backlog, state_dir=BACKLOG_STATE_DIR,
     workspace_root=WORKSPACE_ROOT, sort_key=natural_sort_key,
 )
 app.register_blueprint(manual_review.blueprint)
