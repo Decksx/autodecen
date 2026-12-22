@@ -155,7 +155,7 @@ class ReviewFlowTests(unittest.TestCase):
         self.manager.run_one_book = lambda book_id: self.started.append(book_id)
         self.saved = dict(manual_review._config)
         manual_review.configure(backlog=self.manager, state_dir=str(directory / "state"),
-                                is_local=api.request_is_local, workspace_root=api.WORKSPACE_ROOT,
+                                workspace_root=api.WORKSPACE_ROOT,
                                 sort_key=api.natural_sort_key)
         self.client = api.app.test_client()
 
@@ -179,6 +179,54 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/manual-review/books/{self.book_id}/submit", json={}).status_code, 403)
         self.assertEqual(self.client.post(f"/api/manual-review/books/{self.book_id}/tighten", json={}).status_code, 403)
         self.assertEqual(self.client.post(f"/api/manual-review/books/{self.book_id}/suggestions", json={}).status_code, 403)
+
+    def allow(self, text):
+        Path(manual_review._config["state_dir"], manual_review.ACCESS_FILE).write_text(
+            text, encoding="utf-8")
+
+    def test_a_listed_network_may_review_from_the_page_itself(self):
+        # The phone on the home VPN (192.168.3.0/24) reaching the PC by its address.
+        self.allow('{"networks": ["192.168.3.0/24"]}')
+        phone = {"REMOTE_ADDR": "192.168.3.2"}
+        host = {"Host": "192.168.42.117:5000"}
+        page = f"/api/manual-review/books/{self.book_id}/pages/0"
+        self.assertEqual(self.client.get(page, headers=host, environ_base=phone).status_code, 200)
+        res = self.client.post(f"/api/manual-review/books/{self.book_id}/tighten", environ_base=phone,
+                               json={"index": 0, "mask": mask_url((40, 80, 160, 160))},
+                               headers={**host, "Origin": "http://192.168.42.117:5000"})
+        self.assertEqual(res.status_code, 200)
+        # Same device, but a write without the page's own origin, or from another site.
+        tighten = f"/api/manual-review/books/{self.book_id}/tighten"
+        self.assertEqual(self.client.post(tighten, json={}, headers=host, environ_base=phone).status_code, 403)
+        self.assertEqual(self.client.post(tighten, json={}, environ_base=phone, headers={
+            **host, "Origin": "http://192.168.42.117:8080"}).status_code, 403)
+        # A localhost page on the phone (some other app's server) is not this page.
+        self.assertEqual(self.client.post(tighten, json={}, environ_base=phone, headers={
+            **host, "Origin": "http://localhost:5000"}).status_code, 403)
+        # A device on a network nobody listed (the house LAN).
+        self.assertEqual(self.client.get(page, headers=host, environ_base={"REMOTE_ADDR": "192.168.42.50"}).status_code, 403)
+
+    def test_dns_rebinding_host_names_are_refused_unless_listed(self):
+        # evil.example resolving to this PC is same-origin with itself; only the
+        # Host check stops its page reading books through the reviewer's browser.
+        self.allow('{"networks": ["192.168.3.0/24", "192.168.42.6/32"], "hosts": ["camelia.example.com"]}')
+        page = f"/api/manual-review/books/{self.book_id}/pages/0"
+        phone = {"REMOTE_ADDR": "192.168.3.2"}
+        self.assertEqual(self.client.get(page, environ_base=phone, headers={
+            "Host": "evil.example:5000", "Origin": "http://evil.example:5000"}).status_code, 403)
+        self.assertEqual(self.client.get(page, environ_base=phone, headers={"Host": "evil.example:5000"}).status_code, 403)
+        # A name the operator listed (a tunnel hostname) works, from the tunnel's address.
+        self.assertEqual(self.client.get(page, environ_base={"REMOTE_ADDR": "192.168.42.6"}, headers={
+            "Host": "camelia.example.com", "Origin": "https://camelia.example.com"}).status_code, 200)
+
+    def test_a_malformed_access_file_means_this_computer_only(self):
+        page = f"/api/manual-review/books/{self.book_id}/pages/0"
+        phone = {"REMOTE_ADDR": "192.168.3.2"}
+        for text in ('{"networks": ["192.168.3.0/24"', '{"networks": ["not-a-network"]}', '["192.168.3.0/24"]'):
+            self.allow(text)
+            self.assertEqual(self.client.get(page, environ_base=phone, headers={"Host": "192.168.42.117:5000"}).status_code,
+                             403, text)
+        self.assertEqual(self.client.get(page).status_code, 200)
 
     def test_set_aside_book_is_listed_with_its_flagged_pages(self):
         listed = self.client.get("/api/manual-review/books").get_json()["books"]
