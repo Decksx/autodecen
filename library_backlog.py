@@ -49,6 +49,12 @@ EXCLUDED_DIRECTORY_NAMES = frozenset({
 })
 DEFAULT_SEQUENCE = ("black_bars", "transparent_black", "white_bars", "mosaic")
 BAR_METHODS = DEFAULT_SEQUENCE[:3]
+# Bars a person marked by hand in the manual review page. Never part of an
+# automatic sequence (DEFAULT_SEQUENCE); it is only queued by that page, with
+# the reviewer's masks, and is recorded as its own camelia: tag so a later
+# audit can tell machine-found bars from hand-marked ones.
+MANUAL_BAR_METHOD = "manual_bars"
+RECORDED_METHODS = (*DEFAULT_SEQUENCE, MANUAL_BAR_METHOD)
 # Art styles the bar segmentation models misread (2026-12-21: 3D renders and AI
 # images had clothing, faces and shadows repainted). Compared after removing
 # "other:"/"tag:"/"parody:" prefixes, quotes and the trailing "◊" some
@@ -390,7 +396,7 @@ def inspect_cbz_eligibility(path: str) -> dict:
             result["title"] = " | ".join(title_values) or None
             result["tags"] = tag_values
             result["applied_methods"] = [
-                method for method in DEFAULT_SEQUENCE
+                method for method in RECORDED_METHODS
                 if any(tag.casefold() == f"{METHOD_TAG_PREFIX}{method}" for tag in tag_values)
             ]
             metadata_text = " ".join([*title_values, *tag_values])
@@ -453,7 +459,7 @@ def add_uncensored_tag(path: str, applied_methods: Iterable[str] = ()) -> dict:
     or existing auxiliary member.
     """
     applied_methods = tuple(dict.fromkeys(applied_methods))
-    invalid = [method for method in applied_methods if method not in DEFAULT_SEQUENCE]
+    invalid = [method for method in applied_methods if method not in RECORDED_METHODS]
     if invalid:
         raise ValueError(f"Unknown completed decensor method(s): {', '.join(invalid)}")
     source = os.path.abspath(path)
@@ -498,7 +504,7 @@ def add_uncensored_tag(path: str, applied_methods: Iterable[str] = ()) -> dict:
             if changed:
                 tags_element.text = ", ".join(tags)
             recorded_methods = [
-                method for method in DEFAULT_SEQUENCE
+                method for method in RECORDED_METHODS
                 if any(tag.casefold() == f"{METHOD_TAG_PREFIX}{method}" for tag in tags)
             ]
 
