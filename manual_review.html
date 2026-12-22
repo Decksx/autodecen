@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Camelia: manual bar review</title>
+<style>
+  :root { color-scheme: dark; --bg:#15171c; --panel:#1e2128; --line:#333845; --text:#e6e8ee; --dim:#9aa1b2; --accent:#e5484d; --ok:#46a758; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px system-ui, sans-serif; background:var(--bg); color:var(--text); display:grid; grid-template-columns: 300px 1fr; height:100vh; }
+  aside { border-right:1px solid var(--line); overflow:auto; background:var(--panel); }
+  aside h1 { font-size:15px; margin:12px; }
+  aside .hint { color:var(--dim); margin:0 12px 8px; font-size:12px; }
+  aside label { margin:0 12px 8px; display:block; color:var(--dim); font-size:12px; }
+  #books button { display:block; width:100%; text-align:left; background:none; border:0; border-top:1px solid var(--line); color:var(--text); padding:8px 12px; cursor:pointer; font-size:13px; }
+  #books button:hover, #books button[aria-current="true"] { background:#2a2f3a; }
+  #books .state { color:var(--dim); font-size:11px; display:block; }
+  main { display:grid; grid-template-rows:auto 1fr auto; min-width:0; }
+  .bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:8px; border-bottom:1px solid var(--line); background:var(--panel); }
+  .bar button, .bar select, .bar input[type=number] { background:#2a2f3a; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:5px 9px; font-size:13px; }
+  .bar button[aria-pressed="true"] { border-color:var(--accent); color:#fff; background:#3a2326; }
+  .bar button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  .bar button:disabled { opacity:.45; }
+  .sep { width:1px; height:22px; background:var(--line); margin:0 4px; }
+  #stage { position:relative; overflow:auto; display:flex; justify-content:center; align-items:flex-start; padding:10px; }
+  #wrap { position:relative; }
+  #wrap canvas { position:absolute; left:0; top:0; width:100%; height:100%; }
+  #wrap #page { position:static; display:block; }
+  #mask { opacity:.5; cursor:crosshair; }
+  #suggest { opacity:.35; pointer-events:none; }
+  #snap { opacity:.65; pointer-events:none; }
+  footer { padding:6px 10px; border-top:1px solid var(--line); color:var(--dim); font-size:12px; display:flex; gap:16px; flex-wrap:wrap; }
+  #status { color:var(--text); }
+  .flag { color:#f5a524; }
+  .nothing { color:var(--ok); }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Manual bar review</h1>
+  <p class="hint">Books set aside because the detector flagged bars on black-and-white pages. Brush over real bars only; Submit repairs just those areas.</p>
+  <label><input type="checkbox" id="hide-done" checked> Hide reviewed books</label>
+  <div id="books" role="list"></div>
+</aside>
+<main>
+  <div class="bar" role="toolbar" aria-label="Review tools">
+    <button id="prev" title="Previous page (Left arrow)">&larr; Page</button>
+    <span id="pageno">No book open</span>
+    <button id="next" title="Next page (Right arrow)">Page &rarr;</button>
+    <label><input type="checkbox" id="flagged-only" checked> Flagged pages only</label>
+    <span class="sep"></span>
+    <button id="tool-brush" aria-pressed="true" title="Brush (B)">Brush</button>
+    <button id="tool-box" aria-pressed="false" title="Box (X)">Box</button>
+    <button id="tool-erase" aria-pressed="false" title="Eraser (E)">Eraser</button>
+    <label>Size <input type="number" id="size" min="4" max="400" value="40" style="width:64px"></label>
+    <span class="sep"></span>
+    <button id="suggest-btn" title="Ask Er0mangaSeg to mark likely bars on the flagged pages">Get suggestions</button>
+    <button id="use-suggest" title="Copy the suggestion (blue) into your mask">Use suggestion</button>
+    <button id="clear" title="Clear this page's mask">Clear page</button>
+    <button id="nothing" aria-pressed="false" title="Reviewed: no bars on this page (N)">Nothing here</button>
+    <span class="sep"></span>
+    <label><input type="checkbox" id="snap-on" checked> Snap to bar</label>
+    <button id="preview-snap" title="Show (green) what Snap keeps from your brush on this page">Preview snap</button>
+    <span class="sep"></span>
+    <button id="submit" class="primary">Submit book</button>
+  </div>
+  <div id="stage"><div id="wrap"><canvas id="page"></canvas><canvas id="suggest"></canvas><canvas id="snap"></canvas><canvas id="mask"></canvas></div></div>
+  <footer><span id="status" role="status">Pick a book on the left.</span><span id="summary"></span>
+    <span>Keys: &larr;/&rarr; page, B brush, X box, E eraser, N nothing here, [ ] size, Ctrl+Z undo</span></footer>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const api = async (method, path, body) => {
+  const res = await fetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
+  return data;
+};
+const status = (text) => { $("status").textContent = text; };
+
+let books = [], book = null, pages = [], view = [], pos = 0, tool = "brush";
+// Per page index: { mask: dataURL|null, nothing: bool }. Masks live as small
+// PNG data URLs (mostly transparent), not canvases, to keep memory flat.
+let marks = {};
+let undo = [];
+const pageCanvas = $("page"), maskCanvas = $("mask"), suggestCanvas = $("suggest"), snapCanvas = $("snap");
+const mctx = maskCanvas.getContext("2d");
+
+function text(el, value) { el.textContent = value; return el; }
+
+async function loadBooks() {
+  const { books: list } = await api("GET", "/api/manual-review/books");
+  books = list;
+  renderBooks();
+}
+
+function renderBooks() {
+  const hide = $("hide-done").checked;
+  const box = $("books");
+  box.replaceChildren();
+  for (const b of books) {
+    if (hide && b.review && b.state !== "skipped") continue;
+    const btn = document.createElement("button");
+    btn.setAttribute("role", "listitem");
+    btn.setAttribute("aria-current", String(book && book.id === b.id));
+    btn.append(text(document.createElement("span"), b.name));
+    const s = document.createElement("span");
+    s.className = "state";
+    s.textContent = b.review ? `${b.state}; review ${b.review}` : b.state;
+    btn.append(s);
+    btn.addEventListener("click", () => openBook(b.id));
+    box.append(btn);
+  }
+}
+
+async function openBook(id) {
+  if (book && Object.keys(marks).length && !confirm("Leave this book? Unsubmitted marks will be lost.")) return;
+  status("Loading book…");
+  book = await api("GET", `/api/manual-review/books/${id}`);
+  pages = book.pages;
+  marks = {};
+  undo = [];
+  buildView();
+  pos = 0;
+  renderBooks();
+  await showPage();
+  status(`${book.path}`);
+}
+
+function buildView() {
+  const flaggedOnly = $("flagged-only").checked && pages.some((p) => p.flagged);
+  view = pages.filter((p) => !flaggedOnly || p.flagged).map((p) => p.index);
+}
+
+function saveCurrent() {
+  if (!book || !view.length) return;
+  const index = view[pos];
+  const data = mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height).data;
+  let painted = false;
+  for (let i = 3; i < data.length; i += 4) { if (data[i]) { painted = true; break; } }
+  const prior = marks[index] || {};
+  if (painted) marks[index] = { ...prior, mask: maskCanvas.toDataURL("image/png"), nothing: false };
+  else if (prior.nothing) marks[index] = { nothing: true, mask: null };
+  else delete marks[index];
+  updateSummary();
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => { const img = new Image(); img.onload = () => resolve(img); img.onerror = reject; img.src = src; });
+}
+
+async function showPage() {
+  if (!book || !view.length) { $("pageno").textContent = "No pages"; return; }
+  const index = view[pos];
+  const meta = pages[index];
+  $("pageno").textContent = `Page ${index + 1} of ${pages.length}${meta.flagged ? " (flagged)" : ""}  [${pos + 1}/${view.length} shown]`;
+  const img = await loadImage(`/api/manual-review/books/${book.id}/pages/${index}`);
+  for (const c of [pageCanvas, maskCanvas, suggestCanvas, snapCanvas]) { c.width = img.naturalWidth; c.height = img.naturalHeight; }
+  pageCanvas.getContext("2d").drawImage(img, 0, 0);
+  fitToStage();
+  undo = [];
+  const m = marks[index];
+  if (m && m.mask) mctx.drawImage(await loadImage(m.mask), 0, 0);
+  $("nothing").setAttribute("aria-pressed", String(Boolean(m && m.nothing)));
+  if (book.suggestions.ready.includes(index)) await drawSuggestion(index);
+}
+
+function fitToStage() {
+  const stage = $("stage");
+  const scale = Math.min(1, (stage.clientHeight - 20) / pageCanvas.height, (stage.clientWidth - 20) / pageCanvas.width);
+  $("wrap").style.width = `${pageCanvas.width * scale}px`;
+  $("wrap").style.height = `${pageCanvas.height * scale}px`;
+  pageCanvas.style.width = "100%";
+}
+
+async function drawSuggestion(index) {
+  const img = await loadImage(`/api/manual-review/books/${book.id}/suggestions/${index}?t=${Date.now()}`);
+  tint(suggestCanvas, img, [40, 120, 255]);
+}
+
+// Draw a 0/255 grey mask image onto a canvas as one colour, transparent elsewhere.
+function tint(canvas, img, rgb) {
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const d = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < d.data.length; i += 4) {
+    const on = d.data[i] > 127;
+    d.data[i] = rgb[0]; d.data[i + 1] = rgb[1]; d.data[i + 2] = rgb[2]; d.data[i + 3] = on ? 255 : 0;
+  }
+  ctx.putImageData(d, 0, 0);
+}
+
+function toPage(event) {
+  const r = maskCanvas.getBoundingClientRect();
+  return { x: (event.clientX - r.left) * maskCanvas.width / r.width, y: (event.clientY - r.top) * maskCanvas.height / r.height };
+}
+
+let drawing = null;
+maskCanvas.addEventListener("pointerdown", (e) => {
+  if (!book) return;
+  maskCanvas.setPointerCapture(e.pointerId);
+  undo.push(mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height));
+  if (undo.length > 20) undo.shift();
+  const p = toPage(e);
+  drawing = { start: p, last: p, snapshot: undo[undo.length - 1] };
+  snapCanvas.getContext("2d").clearRect(0, 0, snapCanvas.width, snapCanvas.height);
+  if (tool !== "box") stroke(p, p);
+});
+maskCanvas.addEventListener("pointermove", (e) => {
+  if (!drawing) return;
+  const p = toPage(e);
+  if (tool === "box") {
+    mctx.putImageData(drawing.snapshot, 0, 0);
+    mctx.fillStyle = "rgb(229,72,77)";
+    mctx.fillRect(Math.min(drawing.start.x, p.x), Math.min(drawing.start.y, p.y), Math.abs(p.x - drawing.start.x), Math.abs(p.y - drawing.start.y));
+  } else {
+    stroke(drawing.last, p);
+  }
+  drawing.last = p;
+});
+maskCanvas.addEventListener("pointerup", () => { if (drawing) { drawing = null; markNotNothing(); saveCurrent(); } });
+
+function stroke(a, b) {
+  mctx.globalCompositeOperation = tool === "erase" ? "destination-out" : "source-over";
+  mctx.strokeStyle = "rgb(229,72,77)";
+  mctx.lineWidth = Number($("size").value) * (maskCanvas.width / maskCanvas.getBoundingClientRect().width);
+  mctx.lineCap = "round";
+  mctx.beginPath(); mctx.moveTo(a.x, a.y); mctx.lineTo(b.x, b.y); mctx.stroke();
+  mctx.globalCompositeOperation = "source-over";
+}
+
+function markNotNothing() {
+  const index = view[pos];
+  if (marks[index]) marks[index].nothing = false;
+  $("nothing").setAttribute("aria-pressed", "false");
+}
+
+function setTool(name) {
+  tool = name;
+  for (const t of ["brush", "box", "erase"]) $(`tool-${t}`).setAttribute("aria-pressed", String(t === name));
+}
+
+async function go(delta) {
+  if (!view.length) return;
+  saveCurrent();
+  pos = Math.max(0, Math.min(view.length - 1, pos + delta));
+  await showPage();
+}
+
+function updateSummary() {
+  const marked = Object.values(marks).filter((m) => m.mask).length;
+  const none = Object.values(marks).filter((m) => m.nothing).length;
+  $("summary").textContent = book ? `${marked} page(s) marked, ${none} marked "nothing here"` : "";
+}
+
+$("prev").addEventListener("click", () => go(-1));
+$("next").addEventListener("click", () => go(1));
+$("flagged-only").addEventListener("change", async () => { saveCurrent(); buildView(); pos = 0; await showPage(); });
+$("hide-done").addEventListener("change", renderBooks);
+$("tool-brush").addEventListener("click", () => setTool("brush"));
+$("tool-box").addEventListener("click", () => setTool("box"));
+$("tool-erase").addEventListener("click", () => setTool("erase"));
+$("clear").addEventListener("click", () => { undo.push(mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height)); mctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height); saveCurrent(); });
+$("nothing").addEventListener("click", () => {
+  const index = view[pos];
+  const on = !(marks[index] && marks[index].nothing);
+  if (on) { mctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height); marks[index] = { nothing: true, mask: null }; }
+  else delete marks[index];
+  $("nothing").setAttribute("aria-pressed", String(on));
+  updateSummary();
+});
+$("use-suggest").addEventListener("click", () => {
+  if (!book) return;
+  undo.push(mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height));
+  const s = suggestCanvas.getContext("2d").getImageData(0, 0, suggestCanvas.width, suggestCanvas.height);
+  const m = mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height);
+  for (let i = 0; i < s.data.length; i += 4) if (s.data[i + 3]) { m.data[i] = 229; m.data[i + 1] = 72; m.data[i + 2] = 77; m.data[i + 3] = 255; }
+  mctx.putImageData(m, 0, 0);
+  markNotNothing();
+  saveCurrent();
+});
+$("suggest-btn").addEventListener("click", async () => {
+  if (!book) return;
+  try {
+    const r = await api("POST", `/api/manual-review/books/${book.id}/suggestions`, {});
+    status(r.started ? `Finding likely bars on ${r.pages} flagged page(s)…` : r.reason);
+    pollSuggestions();
+  } catch (err) { status(err.message); }
+});
+async function pollSuggestions() {
+  const fresh = await api("GET", `/api/manual-review/books/${book.id}`);
+  book.suggestions = fresh.suggestions;
+  if (book.suggestions.ready.includes(view[pos])) await drawSuggestion(view[pos]);
+  if (fresh.suggestions.running) setTimeout(pollSuggestions, 2000);
+  else status(`Suggestions ready for ${fresh.suggestions.ready.length} page(s). Blue = suggestion; it does nothing until you use it.`);
+}
+$("preview-snap").addEventListener("click", async () => {
+  saveCurrent();
+  const m = marks[view[pos]];
+  if (!m || !m.mask) { status("Brush something on this page first."); return; }
+  const r = await api("POST", `/api/manual-review/books/${book.id}/tighten`, { index: view[pos], mask: m.mask });
+  tint(snapCanvas, await loadImage(r.mask), [70, 200, 90]);
+  status(r.snapped ? "Green: the part of your brush that Submit will repair (Snap on)." : "Snap found no solid bar here, so your whole brush will be used.");
+});
+$("submit").addEventListener("click", async () => {
+  if (!book) return;
+  saveCurrent();
+  const marked = Object.entries(marks).filter(([, m]) => m.mask);
+  const none = Object.entries(marks).filter(([, m]) => m.nothing).map(([i]) => Number(i));
+  if (!marked.length && !none.length) { status("Mark at least one page, or mark pages \"Nothing here\"."); return; }
+  const question = marked.length
+    ? `Repair ${marked.length} page(s) of this book? The original is backed up to F: first.`
+    : `Record that this book has no real bars (${none.length} page(s) checked)? Nothing will be changed.`;
+  if (!confirm(question)) return;
+  $("submit").disabled = true;
+  try {
+    const r = await api("POST", `/api/manual-review/books/${book.id}/submit`, {
+      pages: marked.map(([i, m]) => ({ index: Number(i), mask: m.mask, snap: $("snap-on").checked })),
+      nothing: none,
+    });
+    status(r.message);
+    marks = {};
+    updateSummary();
+    if (r.status === "started") watch(book.id);
+    await loadBooks();
+  } catch (err) {
+    status(err.message);
+  } finally {
+    $("submit").disabled = false;
+  }
+});
+async function watch(id) {
+  const b = await api("GET", `/api/manual-review/books/${id}`);
+  if (b.state === "queued" || b.state === "processing") { status(`Repairing… (${b.state})`); setTimeout(() => watch(id), 3000); return; }
+  status(b.state === "completed" ? "Done: the book was repaired and verified." : `Finished as ${b.state}: ${b.last_error || ""}`);
+  await loadBooks();
+}
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "ArrowLeft") go(-1);
+  else if (e.key === "ArrowRight") go(1);
+  else if (e.key === "b") setTool("brush");
+  else if (e.key === "x") setTool("box");
+  else if (e.key === "e") setTool("erase");
+  else if (e.key === "n") $("nothing").click();
+  else if (e.key === "[") $("size").value = Math.max(4, Number($("size").value) - 8);
+  else if (e.key === "]") $("size").value = Math.min(400, Number($("size").value) + 8);
+  else if (e.key === "z" && (e.ctrlKey || e.metaKey) && undo.length) { mctx.putImageData(undo.pop(), 0, 0); saveCurrent(); }
+});
+window.addEventListener("resize", () => { if (book) fitToStage(); });
+loadBooks().catch((err) => status(`Couldn't load the book list: ${err.message}`));
+</script>
+</body>
+</html>
