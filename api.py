@@ -23,7 +23,8 @@ from flask import Flask, request, jsonify, send_file, Response, stream_with_cont
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
-from PIL import Image, ImageChops, ImageCms
+from PIL import Image, ImageChops, ImageCms, ImageOps
+import manual_review
 from library_backlog import (
     BacklogStore,
     DEFAULT_SEQUENCE,
@@ -60,7 +61,11 @@ MAX_ARCHIVE_IMAGES = 5000
 MAX_ARCHIVE_IMAGE_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 MAX_BATCH_ARCHIVES = 1000
-MODEL_TYPES = ('black_bars', 'transparent_black', 'white_bars', 'mosaic')
+MODEL_TYPES = ('black_bars', 'transparent_black', 'white_bars', 'mosaic', 'manual_bars')
+# Per processing session: staged page path -> the reviewer's mask for it.
+# Filled only by process_cbz_archive_sync(manual_masks=...), so a
+# manual_bars pass started any other way has no masks and refuses.
+manual_mask_sources = {}
 
 # Global dictionary to store process logs
 process_logs = {}
@@ -998,7 +1003,9 @@ def _validate_runtime_files(model_types):
     }
     missing = []
     for model_type in model_types:
-        if model_type == 'mosaic':
+        # Mosaic uses Aletheia; manual bars use the reviewer's masks. Neither
+        # has a segmentation model, but manual bars still need LaMa (below).
+        if model_type in ('mosaic', 'manual_bars'):
             continue
         model_path = os.path.join(
             WORKSPACE_ROOT, 'smp-segmentation', 'pretrained', model_names[model_type]
@@ -1019,6 +1026,37 @@ def _validate_runtime_files(model_types):
         )
     if 'mosaic' in model_types:
         validate_aletheia_runtime()
+
+
+def _stage_manual_masks(image_paths, staged_names, session_id, temp_dir):
+    """Write each page and its reviewer mask where main.py's inpainting reads them.
+
+    The page is decoded with its EXIF orientation applied, as the review page
+    showed it, so the mask lines up pixel for pixel; a mask of any other size
+    is refused rather than stretched onto the page.
+    """
+    sources = manual_mask_sources.get(session_id)
+    if not sources:
+        raise RuntimeError("manual_bars has no reviewer masks for this job")
+    images_dir = os.path.join(temp_dir, 'images')
+    masks_dir = os.path.join(temp_dir, 'masks')
+    ensure_directory(images_dir)
+    ensure_directory(masks_dir)
+    for image_path, name in zip(image_paths, staged_names):
+        mask_path = sources.get(image_path)
+        if mask_path is None:
+            raise RuntimeError(f"No reviewer mask for page {os.path.basename(image_path)}")
+        stem = os.path.splitext(name)[0] + '.png'
+        with Image.open(filesystem_path(image_path)) as page:
+            page = ImageOps.exif_transpose(page).convert('RGB')
+            with Image.open(filesystem_path(mask_path)) as mask:
+                mask = mask.convert('L')
+                if mask.size != page.size:
+                    raise RuntimeError(
+                        f"Reviewer mask for {os.path.basename(image_path)} is {mask.size}, page is {page.size}"
+                    )
+                mask.point(lambda value: 255 if value >= 128 else 0).save(os.path.join(masks_dir, stem))
+            page.save(os.path.join(images_dir, stem))
 
 
 def _run_model_pass(image_paths, model_type, session_id, pass_number,
@@ -1052,6 +1090,9 @@ def _run_model_pass(image_paths, model_type, session_id, pass_number,
         f"Pass {pass_number}/{pass_count} ({model_type}): staged "
         f"{len(staged_names)} image(s) in {model_input}",
     )
+
+    if model_type == 'manual_bars':
+        _stage_manual_masks(image_paths, staged_names, session_id, temp_dir)
 
     command = [
         sys.executable,
@@ -1363,8 +1404,12 @@ def process_cbz_archive_sync(
     output_dir=None,
     reprocess=False,
     page_methods=None,
+    manual_masks=None,
 ):
     """Process one local CBZ synchronously for CLI and integration callers.
+
+    ``manual_masks`` (archive member name -> mask PNG) runs the manual_bars
+    method on exactly those pages with the reviewer's masks, and nothing else.
 
     ``replace`` keeps the existing path after backing up the untouched source.
     ``copy`` installs a verified result under ``output_dir`` and leaves the
@@ -1401,6 +1446,12 @@ def process_cbz_archive_sync(
     inspection = inspect_cbz_eligibility(filesystem_path(source_path))
     if inspection.get("reason") == "Archive could not be inspected":
         raise ValueError(f"Cannot inspect CBZ: {inspection.get('parse_error')}")
+    if manual_masks is not None:
+        if selected_models != ['manual_bars'] or not manual_masks:
+            raise ValueError("Manual masks run the manual_bars method alone, on at least one page")
+        page_methods = {'manual_bars': list(manual_masks)}
+    elif 'manual_bars' in selected_models:
+        raise ValueError("manual_bars needs the reviewer's masks")
     pending_models = pending_decensor_methods(inspection, selected_models, reprocess)
 
     session_id = str(uuid.uuid4())
@@ -1459,6 +1510,11 @@ def process_cbz_archive_sync(
             page_method_sequence = [
                 normalized_page_methods.get(name) for name in member_names
             ]
+            if manual_masks is not None:
+                manual_mask_sources[session_id] = {
+                    path: manual_masks[name]
+                    for path, name in zip(image_paths, member_names) if name in manual_masks
+                }
         context = {
             **archive_details,
             "original_name": os.path.basename(source_path),
@@ -1486,6 +1542,7 @@ def process_cbz_archive_sync(
         return app.config[f"archive_{session_id}"], session_id
     finally:
         process_log_listeners.pop(session_id, None)
+        manual_mask_sources.pop(session_id, None)
         if os.path.isdir(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -1704,7 +1761,12 @@ def _process_backlog_archive(source_path, sequence, job):
             backlog_process_sessions[book_id] = session_id
 
     page_methods = None
-    if job.get("auto_detect") and job.get("detected_pages"):
+    manual_masks = None
+    if list(sequence) == ["manual_bars"]:
+        # Masks saved by the review page for exactly this file version; a
+        # book that changed since review is refused there, not repainted.
+        manual_masks = manual_review.masks_for_job(job)
+    elif job.get("auto_detect") and job.get("detected_pages"):
         page_methods = json.loads(job["detected_pages"])
 
     try:
@@ -1717,6 +1779,7 @@ def _process_backlog_archive(source_path, sequence, job):
             event_callback=record_pipeline_event,
             session_callback=register_session,
             page_methods=page_methods,
+            manual_masks=manual_masks,
             # A requeue with "Reprocess" must repeat methods the archive
             # already records; without this the pipeline skips the book.
             reprocess=bool(job.get("reprocess")),
@@ -1787,6 +1850,12 @@ library_backlog = LibraryBacklog(
     require_backup_offload=True,
     cancel_callback=_cancel_backlog_work,
 )
+# Manual bar review page (manual_review.py): set-aside B&W books, marked by hand.
+manual_review.configure(
+    backlog=library_backlog, state_dir=BACKLOG_STATE_DIR, is_local=request_is_local,
+    workspace_root=WORKSPACE_ROOT, sort_key=natural_sort_key,
+)
+app.register_blueprint(manual_review.blueprint)
 
 
 def _local_backlog_request():
