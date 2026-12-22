@@ -640,7 +640,10 @@ class LibraryBacklogTests(unittest.TestCase):
             self.assertEqual(calls, [["black_bars"]])
             self.assertEqual(store.book_progress(str(archive))["auto_detect"], 0)
 
-    def test_detector_failure_is_quarantined_and_queue_continues(self):
+    # Fixture pages are placeholder bytes; treat them as color so the
+    # black-and-white bar set-aside does not stop the book under test.
+    @patch("library_backlog.grayscale_bar_pages", return_value=[])
+    def test_detector_failure_is_quarantined_and_queue_continues(self, _grayscale):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "comix"
             archive = root / "Bad Series" / "Bad.cbz"
@@ -756,7 +759,10 @@ class LibraryBacklogTests(unittest.TestCase):
             self.assertEqual(store.book_progress(str(issue_path))["state"], "quarantined")
             self.assertEqual(store.book_progress(str(good))["state"], "completed")
 
-    def test_saved_detection_is_reused_after_interrupted_job(self):
+    # Fixture pages are placeholder bytes; treat them as color so the
+    # black-and-white bar set-aside does not stop the book under test.
+    @patch("library_backlog.grayscale_bar_pages", return_value=[])
+    def test_saved_detection_is_reused_after_interrupted_job(self, _grayscale):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "comix"
             archive = root / "Book.cbz"

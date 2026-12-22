@@ -9,6 +9,7 @@ and GPU intensive.
 from __future__ import annotations
 
 import copy
+import io
 import json
 import logging
 import ntpath
@@ -59,6 +60,42 @@ BAR_EXCLUDED_STYLE_TAGS = frozenset({
     "western cg", "koikatsu",
 })
 _STYLE_TAG_PREFIX = re.compile(r"^(?:other|tag|parody)\s*:\s*")
+# On black-and-white pages the detector cannot tell a censor bar from solid
+# black ink: on 2026-12-22 automatic runs repainted belts, ties, trousers and
+# lettering on three uncensored B&W books, while every bar it found on a color
+# book was real. Mean channel spread (max-min) of a 512px thumbnail measured
+# under 1 on B&W pages and mostly over 10 on color ones (1,153 pages from 200
+# queued books); 8 errs toward setting a book aside, which only delays it.
+GRAYSCALE_PAGE_MAX_SPREAD = 8.0
+BW_BAR_SETASIDE_REASON = "Set aside: bar censorship detected on black-and-white page(s); not processed"
+
+
+def grayscale_bar_pages(source_path: str, pages_by_method: dict) -> list[str]:
+    """Return the bar-flagged pages that are black-and-white.
+
+    A page that cannot be decoded is reported as grayscale, so a book is set
+    aside rather than processed when its color cannot be confirmed.
+    """
+    import numpy as np
+    from PIL import Image
+
+    flagged = [name for method in BAR_METHODS for name in pages_by_method.get(method, ())]
+    if not flagged:
+        return []
+    grayscale = []
+    with zipfile.ZipFile(source_path) as archive:
+        for name in flagged:
+            try:
+                with Image.open(io.BytesIO(archive.read(name))) as opened:
+                    image = opened.convert("RGB")
+                image.thumbnail((512, 512))
+                pixels = np.asarray(image, dtype=np.int16)
+                spread = float((pixels.max(axis=-1) - pixels.min(axis=-1)).mean())
+            except Exception:
+                spread = 0.0
+            if spread < GRAYSCALE_PAGE_MAX_SPREAD:
+                grayscale.append(name)
+    return grayscale
 
 
 def bar_excluded_style_tag(metadata_tags) -> str | None:
@@ -2502,6 +2539,16 @@ class LibraryBacklog:
                             "No queued censorship type was detected; archive left unchanged for review",
                         )
                         continue
+                    if set(BAR_METHODS).intersection(sequence):
+                        # The whole book waits, not only its B&W pages, so the
+                        # later B&W rework finds it by this reason with nothing
+                        # half-applied and recorded as done.
+                        bw_pages = grayscale_bar_pages(job["source_path"], detection["pages_by_method"])
+                        if bw_pages:
+                            self.store.skip_job(
+                                book_id, f"{BW_BAR_SETASIDE_REASON} ({len(bw_pages)} page(s))"
+                            )
+                            continue
                 except Exception as exc:
                     if self._finish_cancellation(job):
                         continue
