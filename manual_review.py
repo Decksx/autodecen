@@ -24,8 +24,11 @@ Flow, and the guard each step carries:
    refuses if the file changed since review: a mask drawn on one version is
    never painted onto another.
 
-Reads (GETs) answer only to this computer and never to another site's page;
-writes also need Camelia's local-origin check. Nothing here loads a model in
+Access: by default only this computer may use the page. The operator can let
+other networks in (a phone on the home VPN, say) by listing them in
+``<state>/manual_review_access.json``; see ``_load_access``. That opens the
+review routes only, never the rest of Camelia. Every request must also come
+from the page itself, never from another website's page (see ``_allowed``). Nothing here loads a model in
 the web process: suggestions run in a subprocess (manual_review_suggest.py).
 """
 from __future__ import annotations
@@ -80,14 +83,14 @@ class ReviewNotUsable(RuntimeError):
     hold_for_review = True
 
 
-def configure(*, backlog, state_dir: str, is_local, workspace_root: str, sort_key) -> None:
-    """Wire the page to Camelia's backlog object, state folder, origin check and page order.
+def configure(*, backlog, state_dir: str, workspace_root: str, sort_key) -> None:
+    """Wire the page to Camelia's backlog object, state folder and page order.
 
     Passed in rather than imported: api.py runs as __main__, so ``import api``
     here would execute a second copy of it, including a second BacklogStore,
     whose start-up recovery pauses the live queue.
     """
-    _config.update(backlog=backlog, state_dir=state_dir, is_local=is_local,
+    _config.update(backlog=backlog, state_dir=state_dir,
                    workspace_root=workspace_root, sort_key=sort_key)
 
 
@@ -104,30 +107,92 @@ def _utc_now() -> str:
 
 
 # ------------------------------------------------------------------ access
-def _read_allowed() -> bool:
-    """Loopback only, and never a request another website's page made.
+ACCESS_FILE = "manual_review_access.json"
 
-    Same-origin GETs and <img> loads carry no Origin header; a cross-site
-    fetch does, and Camelia enables CORS for every route, so the Origin check
-    is what keeps another site from reading library pages.
+
+def _load_access() -> tuple[list, set[str]]:
+    """Networks and host names, besides this computer, that may use the page.
+
+    ``<state>/manual_review_access.json`` is written by the operator, never by
+    Camelia, for example::
+
+        {"networks": ["192.168.3.0/24"], "hosts": ["camelia.example.com"]}
+
+    ``networks`` are the client addresses let in. ``hosts`` are extra names the
+    page may be reached by; IP addresses and ``localhost`` always are. Read on
+    every request, so an edit takes effect without a restart. A missing file
+    means this computer only. An unreadable or malformed one also means this
+    computer only: a typo must never open the page wider than intended.
+    """
+    path = os.path.join(_config["state_dir"], ACCESS_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        networks = [ipaddress.ip_network(value, strict=False) for value in data.get("networks", [])]
+        hosts = {str(value).lower() for value in data.get("hosts", [])}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return [], set()
+    return networks, hosts
+
+
+def _allowed(*, write: bool) -> bool:
+    """May this request use the review routes?
+
+    Three checks, each closing a different hole:
+
+    - Client address: this computer, or a network the operator listed.
+    - Host header: an IP address, ``localhost`` or a listed name. Without
+      this, DNS rebinding works: a page on evil.example whose name is made to
+      resolve to this computer is "same-origin" with it in the browser, and
+      could read library pages through the reviewer's own browser.
+    - Origin: a write must carry one, and it must be this page's own origin
+      (or, on this computer, any localhost origin, as Camelia's other routes
+      allow). A read may omit it: same-origin GETs and <img> loads send none,
+      while another site's fetch always does, and Camelia enables CORS for
+      every route, so this is what keeps other sites out.
     """
     try:
-        if not ipaddress.ip_address(request.remote_addr).is_loopback:
-            return False
+        remote = ipaddress.ip_address(request.remote_addr)
     except (TypeError, ValueError):
         return False
+    networks, hosts = _load_access()
+    if not (remote.is_loopback or any(remote in network for network in networks)):
+        return False
+
+    host = (urlsplit("//" + request.host).hostname or "").lower()
+    if host != "localhost" and host not in hosts:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+
     origin = request.headers.get("Origin")
     if not origin:
+        return not write
+    parts = urlsplit(origin)
+    if parts.netloc.lower() == request.host.lower():
         return True
-    host = urlsplit(origin).hostname
-    try:
-        return host == "localhost" or bool(host) and ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    if remote.is_loopback:
+        origin_host = parts.hostname or ""
+        if origin_host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(origin_host).is_loopback
+        except ValueError:
+            return False
+    return False
+
+
+def _read_allowed() -> bool:
+    return _allowed(write=False)
+
+
+def _write_allowed() -> bool:
+    return _allowed(write=True)
 
 
 def _refused():
-    return jsonify({"error": "Manual review is restricted to this computer"}), 403
+    return jsonify({"error": "Manual review isn't open to this device or page"}), 403
 
 
 # ------------------------------------------------------------------- books
@@ -259,7 +324,7 @@ def suggestion(book_id: int, index: int):
 @blueprint.route("/api/manual-review/books/<int:book_id>/suggestions", methods=["POST"])
 def start_suggestions(book_id: int):
     """Mark likely bars on the detector-flagged pages, in a subprocess."""
-    if not _config["is_local"]():
+    if not _write_allowed():
         return _refused()
     try:
         book = _book(book_id)
@@ -356,7 +421,7 @@ def _png_data_url(image: Image.Image) -> str:
 
 @blueprint.route("/api/manual-review/books/<int:book_id>/tighten", methods=["POST"])
 def tighten_route(book_id: int):
-    if not _config["is_local"]():
+    if not _write_allowed():
         return _refused()
     data = request.get_json(silent=True) or {}
     try:
@@ -404,7 +469,7 @@ def submit(book_id: int):
     "nothing": [i, ...]}``. With no marked pages the review is recorded and
     nothing is repaired.
     """
-    if not _config["is_local"]():
+    if not _write_allowed():
         return _refused()
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
