@@ -31,6 +31,12 @@
   #mask { opacity:.5; cursor:crosshair; }
   #suggest { opacity:.35; pointer-events:none; }
   #snap { opacity:.75; pointer-events:none; }
+  #previous { opacity:.4; pointer-events:none; }
+  .tabs { display:flex; margin:0 12px 8px; gap:4px; }
+  .tabs button { flex:1; background:#2a2f3a; color:var(--dim); border:1px solid var(--line); border-radius:4px; padding:7px 4px; font-size:13px; cursor:pointer; }
+  .tabs button[aria-selected="true"] { color:#fff; border-color:var(--accent); background:#3a2326; }
+  #books .result-ok { color:var(--ok); }
+  #books .result-warn { color:#f5a524; }
   footer { padding:6px 10px; border-top:1px solid var(--line); color:var(--dim); font-size:12px; display:flex; gap:16px; flex-wrap:wrap; }
   #status { color:var(--text); }
   /* Phone or tablet: bigger targets, and the book list folds away. */
@@ -52,7 +58,10 @@
 <aside>
   <h1>Manual bar review</h1>
   <p class="hint">Books set aside because the detector flagged bars on black-and-white pages. Mark real bars only; Submit repairs just those areas.</p>
-  <label><input type="checkbox" id="hide-done" checked> Hide reviewed books</label>
+  <div class="tabs" role="tablist">
+    <button id="tab-todo" role="tab" aria-selected="true">To review</button>
+    <button id="tab-done" role="tab" aria-selected="false">Reviewed</button>
+  </div>
   <div id="books" role="list"></div>
 </aside>
 <main>
@@ -85,7 +94,7 @@
     <span class="sep"></span>
     <button id="submit" class="primary">Submit book</button>
   </div>
-  <div id="stage"><div id="wrap"><canvas id="page"></canvas><canvas id="suggest"></canvas><canvas id="mask"></canvas><canvas id="snap"></canvas></div></div>
+  <div id="stage"><div id="wrap"><canvas id="page"></canvas><canvas id="suggest"></canvas><canvas id="previous"></canvas><canvas id="mask"></canvas><canvas id="snap"></canvas></div></div>
   <footer><span id="status" role="status">Pick a book.</span><span id="summary"></span>
     <span class="keys">Keys: &larr;/&rarr; page, B brush, L lasso, X box, E eraser, N nothing here, [ ] size, +/- zoom, 0 fit, Ctrl+Z undo</span></footer>
 </main>
@@ -105,12 +114,15 @@ const UNDO_LIMIT = coarse ? 6 : 20;   // each step is a full-page bitmap; phones
 const MARK = "rgb(229,72,77)";
 
 let books = [], book = null, pages = [], view = [], pos = 0, tool = "brush";
+let tab = "todo";
+let previousMarked = new Set();   // page indexes the book's last review marked
 // Per page index: { mask: dataURL|null, nothing: bool }. Masks live as small
 // PNG data URLs (mostly transparent), not canvases, to keep memory flat.
 let marks = {};
 let undo = [];
 let zoom = 1;          // 1 = whole page fits the stage
 const pageCanvas = $("page"), maskCanvas = $("mask"), suggestCanvas = $("suggest"), snapCanvas = $("snap");
+const previousCanvas = $("previous");
 const mctx = maskCanvas.getContext("2d");
 const sctx = snapCanvas.getContext("2d");
 const stage = $("stage"), wrap = $("wrap");
@@ -123,19 +135,43 @@ async function loadBooks() {
   renderBooks();
 }
 
+// A book is still to review until a review was saved and acted on. A review
+// saved while the queue was busy ("saved_not_started") still needs a Submit.
+function reviewed(b) { return Boolean(b.review) && b.review !== "saved_not_started"; }
+
+// What became of a reviewed book, in words, and whether it needs a look.
+function result(b) {
+  if (b.review === "no_bars") return ["No bars", "result-ok"];
+  if (b.state === "completed") return ["Repaired", "result-ok"];
+  if (b.state === "queued" || b.state === "processing") return ["Repairing…", ""];
+  return [`Not repaired (${b.state}): check`, "result-warn"];
+}
+
 function renderBooks() {
-  const hide = $("hide-done").checked;
+  const todo = books.filter((b) => !reviewed(b));
+  // Newest review first, so what was just done is at the top.
+  const done = books.filter(reviewed).sort((a, b) => (b.reviewed_at || "").localeCompare(a.reviewed_at || ""));
+  $("tab-todo").textContent = `To review (${todo.length})`;
+  $("tab-done").textContent = `Reviewed (${done.length})`;
+  $("tab-todo").setAttribute("aria-selected", String(tab === "todo"));
+  $("tab-done").setAttribute("aria-selected", String(tab === "done"));
   const box = $("books");
   box.replaceChildren();
-  for (const b of books) {
-    if (hide && b.review && b.state !== "skipped") continue;
+  for (const b of tab === "todo" ? todo : done) {
     const btn = document.createElement("button");
     btn.setAttribute("role", "listitem");
     btn.setAttribute("aria-current", String(book && book.id === b.id));
     btn.append(text(document.createElement("span"), b.name));
     const s = document.createElement("span");
     s.className = "state";
-    s.textContent = b.review ? `${b.state}; review ${b.review}` : b.state;
+    if (tab === "done") {
+      const [label, cls] = result(b);
+      const when = b.reviewed_at ? new Date(b.reviewed_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+      s.textContent = `${label} · ${when}`;
+      if (cls) s.classList.add(cls);
+    } else {
+      s.textContent = b.review === "saved_not_started" ? "Saved, not started: submit again" : b.state;
+    }
     btn.append(s);
     btn.addEventListener("click", () => openBook(b.id));
     box.append(btn);
@@ -150,11 +186,24 @@ async function openBook(id) {
   pages = book.pages;
   marks = {};
   undo = [];
+  // Reopening a reviewed book: its "nothing here" pages come back as they
+  // were, and last time's marks show in purple (not as marks, so a second
+  // Submit doesn't repaint pages that were already repaired).
+  previousMarked = new Set();
+  const review = book.review;
+  if (review) {
+    const byName = new Map(pages.map((p) => [p.name, p.index]));
+    for (const name of review.nothing || []) if (byName.has(name)) marks[byName.get(name)] = { nothing: true, mask: null };
+    for (const page of Object.values(review.pages || {})) previousMarked.add(page.index);
+  }
+  updateSummary();
   buildView();
   pos = 0;
   renderBooks();
   await showPage();
-  status(`${book.path}`);
+  status(review
+    ? `Reviewed ${new Date(review.submitted_at).toLocaleString()}. ${previousMarked.size ? "Purple = what you marked last time. " : ""}Submitting again replaces that review.`
+    : `${book.path}`);
 }
 
 function buildView() {
@@ -185,7 +234,7 @@ async function showPage() {
   const meta = pages[index];
   $("pageno").textContent = `${index + 1}/${pages.length}${meta.flagged ? " flagged" : ""} [${pos + 1}/${view.length}]`;
   const img = await loadImage(`/api/manual-review/books/${book.id}/pages/${index}`);
-  for (const c of [pageCanvas, maskCanvas, suggestCanvas, snapCanvas]) { c.width = img.naturalWidth; c.height = img.naturalHeight; }
+  for (const c of [pageCanvas, maskCanvas, suggestCanvas, snapCanvas, previousCanvas]) { c.width = img.naturalWidth; c.height = img.naturalHeight; }
   pageCanvas.getContext("2d").drawImage(img, 0, 0);
   zoom = 1;
   layout();
@@ -194,6 +243,12 @@ async function showPage() {
   if (m && m.mask) mctx.drawImage(await loadImage(m.mask), 0, 0);
   $("nothing").setAttribute("aria-pressed", String(Boolean(m && m.nothing)));
   if (book.suggestions.ready.includes(index)) await drawSuggestion(index);
+  if (previousMarked.has(index)) {
+    // Only a picture of last time: if it can't be loaded, the page still works.
+    try {
+      tint(previousCanvas, await loadImage(`/api/manual-review/books/${book.id}/review-masks/${index}`), [170, 90, 255]);
+    } catch (_) { status("Couldn't load last time's marks for this page."); }
+  }
 }
 
 function fitScale() {
@@ -411,7 +466,8 @@ $("books-toggle").addEventListener("click", () => document.body.classList.toggle
 $("prev").addEventListener("click", () => go(-1));
 $("next").addEventListener("click", () => go(1));
 $("flagged-only").addEventListener("change", async () => { saveCurrent(); buildView(); pos = 0; await showPage(); });
-$("hide-done").addEventListener("change", renderBooks);
+$("tab-todo").addEventListener("click", () => { tab = "todo"; renderBooks(); });
+$("tab-done").addEventListener("click", () => { tab = "done"; renderBooks(); });
 for (const t of ["brush", "lasso", "box", "erase"]) $(`tool-${t}`).addEventListener("click", () => setTool(t));
 $("undo").addEventListener("click", undoLast);
 $("zoom-in").addEventListener("click", () => setZoom(zoom * 1.5));

@@ -257,6 +257,25 @@ class ReviewFlowTests(unittest.TestCase):
         with zipfile.ZipFile(self.book) as archive:
             self.assertEqual((training / f"{self.book_id}-0000" / "page.png").read_bytes(), archive.read("001.png"))
 
+    def test_a_reviewed_book_can_be_reopened_with_its_saved_marks(self):
+        # The "Reviewed" tab: the list says when each book was reviewed, and a
+        # reopened book shows last time's marks for the pages that had them.
+        self.post(f"/api/manual-review/books/{self.book_id}/submit",
+                  {"pages": [{"index": 0, "mask": mask_url((40, 80, 160, 160)), "snap": False}], "nothing": [1]})
+        listed = self.client.get("/api/manual-review/books").get_json()["books"][0]
+        self.assertEqual(listed["review"], "submitted")
+        self.assertTrue(listed["reviewed_at"])
+        res = self.client.get(f"/api/manual-review/books/{self.book_id}/review-masks/0")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(white_pixels(Image.open(io.BytesIO(res.data))), 121 * 81)  # the brush, unsnapped
+        self.assertEqual(self.client.get(f"/api/manual-review/books/{self.book_id}/review-masks/1").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/manual-review/books/{self.book_id}/review-masks/0",
+                                         headers={"Origin": "https://evil.example"}).status_code, 403)
+
+    def test_an_unreviewed_book_has_no_saved_marks(self):
+        self.assertIsNone(self.client.get("/api/manual-review/books").get_json()["books"][0]["reviewed_at"])
+        self.assertEqual(self.client.get(f"/api/manual-review/books/{self.book_id}/review-masks/0").status_code, 404)
+
     def test_nothing_here_review_records_and_queues_nothing(self):
         res = self.post(f"/api/manual-review/books/{self.book_id}/submit", {"pages": [], "nothing": [0, 1]})
         self.assertEqual(res.get_json()["status"], "no_bars")
