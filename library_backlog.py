@@ -76,8 +76,7 @@ def grayscale_bar_pages(source_path: str, pages_by_method: dict) -> list[str]:
     A page that cannot be decoded is reported as grayscale, so a book is set
     aside rather than processed when its color cannot be confirmed.
     """
-    import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageChops, ImageStat
 
     flagged = [name for method in BAR_METHODS for name in pages_by_method.get(method, ())]
     if not flagged:
@@ -89,8 +88,11 @@ def grayscale_bar_pages(source_path: str, pages_by_method: dict) -> list[str]:
                 with Image.open(io.BytesIO(archive.read(name))) as opened:
                     image = opened.convert("RGB")
                 image.thumbnail((512, 512))
-                pixels = np.asarray(image, dtype=np.int16)
-                spread = float((pixels.max(axis=-1) - pixels.min(axis=-1)).mean())
+                red, green, blue = image.split()
+                # Per-pixel max-min across channels, averaged: 0 for pure gray.
+                brightest = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+                darkest = ImageChops.darker(ImageChops.darker(red, green), blue)
+                spread = ImageStat.Stat(ImageChops.subtract(brightest, darkest)).mean[0]
             except Exception:
                 spread = 0.0
             if spread < GRAYSCALE_PAGE_MAX_SPREAD:
