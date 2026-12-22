@@ -8,3 +8,5 @@ camelia-ui/.output/
 camelia-decensor/state/*.sqlite3*
 camelia-decensor/state/originals/
 camelia-decensor/state/benchmarks/
+camelia-decensor/state/manual_review/
+camelia-decensor/state/training_bars/

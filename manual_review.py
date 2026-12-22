@@ -1,0 +1,496 @@
+"""Manual bar review: a person marks bars on set-aside pages, Camelia repairs them.
+
+Why this exists: on black-and-white pages neither the Aletheia detector nor
+Er0mangaSeg can tell a censor bar from black lettering, thick lines or roof
+edges (2026-12-22, 343 labelled detections: 65 real). Books with any bar on a
+B&W page are therefore set aside unprocessed. This page lets the operator
+look at those books, brush over the real bars, and submit. Only the brushed
+areas are repaired.
+
+Flow, and the guard each step carries:
+
+1. ``GET /manual-review`` serves the review page; ``/api/manual-review/...``
+   lists set-aside books, serves pages (EXIF orientation applied, the same
+   orientation the repair uses) and optional Er0mangaSeg suggestions.
+2. ``POST .../tighten`` snaps a rough brush stroke to the solid black or white
+   bar inside it, so the reviewer can stay rough. Nothing is saved.
+3. ``POST .../submit`` saves the final masks with the file's size and mtime,
+   saves every reviewed page to the training set, then queues the book for the
+   ``manual_bars`` method and starts Camelia's ordinary one-book run. That run
+   keeps every existing guard: source preflight, original backup offloaded to
+   F:, ComicAutomation handoff, rebuilt-archive verification, metadata tags.
+   It refuses unless the queue is paused and idle.
+4. When the worker reaches the book, ``masks_for_job`` hands it the masks, and
+   refuses if the file changed since review: a mask drawn on one version is
+   never painted onto another.
+
+Reads (GETs) answer only to this computer and never to another site's page;
+writes also need Camelia's local-origin check. Nothing here loads a model in
+the web process: suggestions run in a subprocess (manual_review_suggest.py).
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import zipfile
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+import ipaddress
+
+from flask import Blueprint, Response, jsonify, request, send_file
+from PIL import Image, ImageFilter, ImageOps
+
+blueprint = Blueprint("manual_review", __name__)
+
+SET_ASIDE_PREFIX = "Set aside: bar censorship detected on black-and-white"
+METHOD = "manual_bars"
+IMAGE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "bmp", "gif", "avif")
+MAX_MASK_BYTES = 32 * 1024 * 1024
+# Tightening (Snap to bar). Bars are thick bands of the darkest tone under
+# the brush, but not necessarily black: on 2026-12-22 the real bars in
+# "Remaining in love" were grey 55-70, so a fixed "near-black" cut caught only
+# their edges. White is never snapped to: blank paper is as white as a white
+# bar, and snapping to it repainted the paper instead. A white bar therefore
+# keeps the whole brush (see MIN_SNAP_SHARE).
+DARK_MARGIN = 25        # keep tones up to the brush's 2nd-percentile tone + this
+DARK_CEILING = 110      # ...but never lighter than this, so mid-grey art is never "bar"
+LINE_WIDTH = 5          # bands thinner than this (outlines, lettering strokes) are dropped
+MIN_SNAP_SHARE = 0.10   # below this share of the brush, no bar was found: keep the brush
+GROW_PIXELS = 4         # cover anti-aliased bar edges
+
+_config: dict = {}
+_suggest_lock = threading.Lock()
+_suggest_running: set[int] = set()
+
+
+class ReviewNotUsable(RuntimeError):
+    """The saved review can't be applied to the book as it is now.
+
+    ``hold_for_review`` makes the backlog worker skip the book in place (as it
+    does for the change guard) instead of moving it to the processing-issues
+    folder: nothing is wrong with the book, only with the saved masks.
+    """
+
+    hold_for_review = True
+
+
+def configure(*, backlog, state_dir: str, is_local, workspace_root: str, sort_key) -> None:
+    """Wire the page to Camelia's backlog object, state folder, origin check and page order.
+
+    Passed in rather than imported: api.py runs as __main__, so ``import api``
+    here would execute a second copy of it, including a second BacklogStore,
+    whose start-up recovery pauses the live queue.
+    """
+    _config.update(backlog=backlog, state_dir=state_dir, is_local=is_local,
+                   workspace_root=workspace_root, sort_key=sort_key)
+
+
+def review_root() -> str:
+    return os.path.join(_config["state_dir"], "manual_review")
+
+
+def training_root() -> str:
+    return os.path.join(_config["state_dir"], "training_bars")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ------------------------------------------------------------------ access
+def _read_allowed() -> bool:
+    """Loopback only, and never a request another website's page made.
+
+    Same-origin GETs and <img> loads carry no Origin header; a cross-site
+    fetch does, and Camelia enables CORS for every route, so the Origin check
+    is what keeps another site from reading library pages.
+    """
+    try:
+        if not ipaddress.ip_address(request.remote_addr).is_loopback:
+            return False
+    except (TypeError, ValueError):
+        return False
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    host = urlsplit(origin).hostname
+    try:
+        return host == "localhost" or bool(host) and ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _refused():
+    return jsonify({"error": "Manual review is restricted to this computer"}), 403
+
+
+# ------------------------------------------------------------------- books
+def _book(book_id: int) -> dict:
+    with _config["backlog"].store.connect() as db:
+        row = db.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+    if row is None:
+        raise LookupError("No such book")
+    return dict(row)
+
+
+def _page_names(source_path: str) -> list[str]:
+    """Image members in Camelia's processing order (natural sort)."""
+    with zipfile.ZipFile(source_path) as archive:
+        names = [m.filename.replace("\\", "/") for m in archive.infolist()
+                 if not m.is_dir() and m.filename.rsplit(".", 1)[-1].lower() in IMAGE_EXTENSIONS]
+    return sorted(names, key=_config["sort_key"])  # the order the pipeline extracts pages in
+
+
+def _flagged_pages(book: dict) -> list[str]:
+    try:
+        pages = json.loads(book.get("detected_pages") or "{}")
+    except ValueError:
+        return []
+    return sorted({name for method in ("black_bars", "transparent_black", "white_bars")
+                   for name in pages.get(method, [])})
+
+
+def _review_dir(book_id: int) -> str:
+    return os.path.join(review_root(), str(book_id))
+
+
+def _load_review(book_id: int) -> dict | None:
+    path = os.path.join(_review_dir(book_id), "review.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _page_image(source_path: str, name: str) -> Image.Image:
+    with zipfile.ZipFile(source_path) as archive:
+        data = archive.read(name)
+    image = Image.open(io.BytesIO(data))
+    return ImageOps.exif_transpose(image).convert("RGB")
+
+
+@blueprint.route("/manual-review", methods=["GET"])
+def page():
+    if not _read_allowed():
+        return _refused()
+    return send_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manual_review.html"),
+                     mimetype="text/html", max_age=0)
+
+
+@blueprint.route("/api/manual-review/books", methods=["GET"])
+def list_books():
+    if not _read_allowed():
+        return _refused()
+    with _config["backlog"].store.connect() as db:
+        rows = db.execute(
+            """SELECT id, source_path, state, last_error FROM books
+               WHERE (state='skipped' AND last_error LIKE ?)
+                  OR selected_sequence LIKE ?
+               ORDER BY source_path""",
+            (SET_ASIDE_PREFIX + "%", f'%"{METHOD}"%'),
+        ).fetchall()
+    books = []
+    for row in rows:
+        review = _load_review(row["id"])
+        books.append({
+            "id": row["id"], "path": row["source_path"], "name": os.path.basename(row["source_path"]),
+            "state": row["state"], "last_error": row["last_error"],
+            "review": review["status"] if review else None,
+        })
+    return jsonify({"books": books})
+
+
+@blueprint.route("/api/manual-review/books/<int:book_id>", methods=["GET"])
+def book_detail(book_id: int):
+    if not _read_allowed():
+        return _refused()
+    try:
+        book = _book(book_id)
+        names = _page_names(book["source_path"])
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except (OSError, zipfile.BadZipFile) as exc:
+        return jsonify({"error": f"Book can't be read: {exc}"}), 409
+    flagged = set(_flagged_pages(book))
+    suggestions = os.path.join(_review_dir(book_id), "suggestions")
+    return jsonify({
+        "id": book_id, "path": book["source_path"], "state": book["state"], "last_error": book["last_error"],
+        "pages": [{"index": i, "name": n, "flagged": n in flagged} for i, n in enumerate(names)],
+        "review": _load_review(book_id),
+        "suggestions": {
+            "running": book_id in _suggest_running,
+            "ready": sorted(int(f.split(".")[0]) for f in os.listdir(suggestions) if f.endswith(".png"))
+            if os.path.isdir(suggestions) else [],
+        },
+    })
+
+
+@blueprint.route("/api/manual-review/books/<int:book_id>/pages/<int:index>", methods=["GET"])
+def page_image(book_id: int, index: int):
+    if not _read_allowed():
+        return _refused()
+    try:
+        book = _book(book_id)
+        names = _page_names(book["source_path"])
+        image = _page_image(book["source_path"], names[index])
+    except (LookupError, IndexError):
+        return jsonify({"error": "No such page"}), 404
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=92)
+    return Response(out.getvalue(), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@blueprint.route("/api/manual-review/books/<int:book_id>/suggestions/<int:index>", methods=["GET"])
+def suggestion(book_id: int, index: int):
+    if not _read_allowed():
+        return _refused()
+    path = os.path.join(_review_dir(book_id), "suggestions", f"{index}.png")
+    if not os.path.isfile(path):
+        return jsonify({"error": "No suggestion for this page"}), 404
+    return send_file(path, mimetype="image/png", max_age=0)
+
+
+@blueprint.route("/api/manual-review/books/<int:book_id>/suggestions", methods=["POST"])
+def start_suggestions(book_id: int):
+    """Mark likely bars on the detector-flagged pages, in a subprocess."""
+    if not _config["is_local"]():
+        return _refused()
+    try:
+        book = _book(book_id)
+        names = _page_names(book["source_path"])
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    flagged = [i for i, n in enumerate(names) if n in set(_flagged_pages(book))]
+    if not flagged:
+        return jsonify({"started": False, "reason": "The detector flagged no pages in this book"})
+    with _suggest_lock:
+        if book_id in _suggest_running:
+            return jsonify({"started": False, "reason": "Already running"})
+        _suggest_running.add(book_id)
+    out_dir = os.path.join(_review_dir(book_id), "suggestions")
+    os.makedirs(out_dir, exist_ok=True)
+    command = [sys.executable, "-u", os.path.join(_config["workspace_root"], "manual_review_suggest.py"),
+               "--archive", book["source_path"], "--out", out_dir,
+               "--pages", json.dumps({str(i): names[i] for i in flagged})]
+
+    def run():
+        try:
+            subprocess.run(command, cwd=_config["workspace_root"], capture_output=True, timeout=1800, check=False)
+        finally:
+            with _suggest_lock:
+                _suggest_running.discard(book_id)
+
+    threading.Thread(target=run, daemon=True, name=f"manual-review-suggest-{book_id}").start()
+    return jsonify({"started": True, "pages": len(flagged)})
+
+
+# ----------------------------------------------------------------- masks
+def _decode_mask(data_url: str, size: tuple[int, int]) -> Image.Image:
+    """A PNG data URL from the page, as a 0/255 mask the size of the page."""
+    if not isinstance(data_url, str) or not data_url.startswith("data:image/png;base64,"):
+        raise ValueError("A mask must be a PNG data URL")
+    raw = data_url.split(",", 1)[1]
+    if len(raw) > MAX_MASK_BYTES:
+        raise ValueError("Mask is too large")
+    try:
+        mask = Image.open(io.BytesIO(base64.b64decode(raw, validate=True)))
+        mask.load()
+    except (binascii.Error, OSError) as exc:
+        raise ValueError("Mask is not a readable PNG") from exc
+    if mask.size != size:
+        raise ValueError(f"Mask is {mask.size}, page is {size}")
+    # The page draws with a translucent colour; any painted pixel counts.
+    alpha = mask.getchannel("A") if mask.mode in ("RGBA", "LA") else mask.convert("L")
+    return alpha.point(lambda value: 255 if value > 0 else 0)
+
+
+def tighten(page: Image.Image, rough: Image.Image) -> Image.Image:
+    """Snap a rough brushed area to the dark bar bands inside it.
+
+    Keeps brushed pixels in the darkest tone range under the brush, drops
+    anything thinner than LINE_WIDTH (outlines, lettering), fills small gaps,
+    and grows the result a few pixels to cover anti-aliased edges, never past
+    the brush. If that keeps under MIN_SNAP_SHARE of the brushed area, no bar
+    was found and the brush is returned unchanged: the reviewer's mark is
+    never silently dropped.
+    """
+    gray = page.convert("L")
+    empty = Image.new("L", gray.size, 0)
+    histogram = Image.composite(gray, empty, rough).histogram(mask=rough)
+    brushed = sum(histogram)
+    if brushed == 0:
+        return rough
+    # The tone 2% of the brushed pixels are at or below: the bar's own tone
+    # when a bar is there, robust to a few stray pure-black specks.
+    running, darkest = 0, 0
+    for tone, count in enumerate(histogram):
+        running += count
+        if running >= 0.02 * brushed:
+            darkest = tone
+            break
+    cut = min(DARK_CEILING, darkest + DARK_MARGIN)
+    solid = gray.point(lambda v: 255 if v <= cut else 0)
+    inside = Image.composite(solid, empty, rough)
+    # Opening drops strokes thinner than LINE_WIDTH; closing fills screentone gaps.
+    inside = inside.filter(ImageFilter.MinFilter(LINE_WIDTH)).filter(ImageFilter.MaxFilter(LINE_WIDTH))
+    inside = inside.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
+    grown = inside.filter(ImageFilter.MaxFilter(2 * GROW_PIXELS + 1))
+    snapped = Image.composite(grown, empty, rough)
+    kept = snapped.histogram()[255]
+    if kept < MIN_SNAP_SHARE * brushed:
+        return rough
+    return snapped
+
+
+def _png_data_url(image: Image.Image) -> str:
+    out = io.BytesIO()
+    image.save(out, "PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+
+
+@blueprint.route("/api/manual-review/books/<int:book_id>/tighten", methods=["POST"])
+def tighten_route(book_id: int):
+    if not _config["is_local"]():
+        return _refused()
+    data = request.get_json(silent=True) or {}
+    try:
+        book = _book(book_id)
+        names = _page_names(book["source_path"])
+        page_ = _page_image(book["source_path"], names[int(data.get("index"))])
+        rough = _decode_mask(data.get("mask"), page_.size)
+    except (LookupError, IndexError, TypeError):
+        return jsonify({"error": "No such page"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    snapped = tighten(page_, rough)
+    return jsonify({"mask": _png_data_url(snapped), "snapped": snapped is not rough})
+
+
+def _save_training_sample(book: dict, name: str, index: int, final: Image.Image | None,
+                          rough: Image.Image | None) -> None:
+    """Keep the untouched page and the reviewer's verdict for future training.
+
+    The page bytes are copied before the book is repaired, so the sample is
+    the censored original. "none" samples (reviewed, no bar) matter as much
+    as bars: they are exactly the lettering and lines today's models mistake.
+    """
+    folder = os.path.join(training_root(), f"{book['id']}-{index:04d}")
+    os.makedirs(folder, exist_ok=True)
+    with zipfile.ZipFile(book["source_path"]) as archive:
+        data = archive.read(name)
+    extension = name.rsplit(".", 1)[-1].lower()
+    with open(os.path.join(folder, f"page.{extension}"), "wb") as handle:
+        handle.write(data)
+    if final is not None:
+        final.save(os.path.join(folder, "mask.png"))
+        rough.save(os.path.join(folder, "rough.png"))
+    with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as handle:
+        json.dump({"source": book["source_path"], "member": name, "index": index,
+                   "label": "bars" if final is not None else "none",
+                   "orientation": "exif_transposed", "reviewed_at": _utc_now()}, handle, indent=1)
+
+
+@blueprint.route("/api/manual-review/books/<int:book_id>/submit", methods=["POST"])
+def submit(book_id: int):
+    """Save masks and training samples, then repair the marked pages.
+
+    Body: ``{"pages": [{"index": i, "mask": <png data url>, "snap": bool}],
+    "nothing": [i, ...]}``. With no marked pages the review is recorded and
+    nothing is repaired.
+    """
+    if not _config["is_local"]():
+        return _refused()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A review object is required"}), 400
+    try:
+        book = _book(book_id)
+        source = book["source_path"]
+        names = _page_names(source)
+        before = os.stat(source)
+        marked = []
+        for item in data.get("pages") or []:
+            index = int(item["index"])
+            name = names[index]
+            page_ = _page_image(source, name)
+            rough = _decode_mask(item.get("mask"), page_.size)
+            if rough.histogram()[255] == 0:
+                continue
+            final = tighten(page_, rough) if item.get("snap", True) else rough
+            marked.append((index, name, rough, final))
+        nothing = sorted({int(i) for i in data.get("nothing") or []} - {m[0] for m in marked})
+        for index in nothing:
+            names[index]  # IndexError for a page that does not exist
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except (IndexError, KeyError, TypeError):
+        return jsonify({"error": "The review names a page this book doesn't have"}), 400
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if book["state"] == "processing":
+        return jsonify({"error": "This book is being processed right now"}), 409
+
+    folder = _review_dir(book_id)
+    masks_dir = os.path.join(folder, "masks")
+    os.makedirs(masks_dir, exist_ok=True)
+    pages = {}
+    for index, name, rough, final in marked:
+        mask_path = os.path.join(masks_dir, f"{index:04d}.png")
+        final.save(mask_path)
+        pages[name] = {"index": index, "mask": mask_path}
+        _save_training_sample(book, name, index, final, rough)
+    for index in nothing:
+        _save_training_sample(book, names[index], index, None, None)
+    after = os.stat(source)
+    if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+        return jsonify({"error": "The book changed while it was being reviewed; reload it"}), 409
+    review = {
+        "book_id": book_id, "source_path": source, "file_size": after.st_size, "mtime_ns": after.st_mtime_ns,
+        "pages": pages, "nothing": [names[i] for i in nothing], "submitted_at": _utc_now(),
+        "status": "submitted" if pages else "no_bars",
+    }
+    with open(os.path.join(folder, "review.json"), "w", encoding="utf-8") as handle:
+        json.dump(review, handle, indent=1, ensure_ascii=False)
+    if not pages:
+        return jsonify({"status": "no_bars", "message": "Saved: no bars on this book, nothing to repair."})
+
+    backlog = _config["backlog"]
+    try:
+        backlog.store.requeue_book(source, [METHOD], True)
+        backlog.run_one_book(book_id)
+    except ValueError as exc:
+        # The masks are saved; the book is queued (or still set aside) and can
+        # be run later from here or by resuming the queue.
+        review["status"] = "saved_not_started"
+        with open(os.path.join(folder, "review.json"), "w", encoding="utf-8") as handle:
+            json.dump(review, handle, indent=1, ensure_ascii=False)
+        return jsonify({"status": "saved_not_started", "message": f"Masks saved, but the repair didn't start: {exc}"}), 409
+    return jsonify({"status": "started", "pages": len(pages),
+                    "message": f"Repairing {len(pages)} page(s). The original is backed up to F: first."})
+
+
+def masks_for_job(job: dict) -> dict[str, str]:
+    """The reviewer's masks for this queued book, by archive member name.
+
+    Refuses if there is no submitted review, if it was for another file, or if
+    the file changed since the review: those masks were drawn on other pixels.
+    """
+    review = _load_review(job["id"])
+    if not review or not review.get("pages"):
+        raise ReviewNotUsable("No submitted manual review for this book")
+    if os.path.normcase(review["source_path"]) != os.path.normcase(job["source_path"]):
+        raise ReviewNotUsable("The manual review was for a different file")
+    current = os.stat(job["source_path"])
+    if (current.st_size, current.st_mtime_ns) != (review["file_size"], review["mtime_ns"]):
+        raise ReviewNotUsable("The book changed since it was reviewed; review it again")
+    masks = {name: page["mask"] for name, page in review["pages"].items()}
+    missing = [path for path in masks.values() if not os.path.isfile(path)]
+    if missing:
+        raise ReviewNotUsable(f"Reviewer mask file missing: {missing[0]}")
+    return masks
