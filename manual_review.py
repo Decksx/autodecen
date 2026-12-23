@@ -60,6 +60,8 @@ blueprint = Blueprint("manual_review", __name__)
 SET_ASIDE_PREFIX = "Set aside: bar censorship detected on black-and-white"
 # Books the review scan (below) found bars in, color or black-and-white.
 SCAN_PREFIX = "Set aside for manual review: bar censorship detected"
+# Left on a book the scan put back in the queue: checked, no bars found.
+SCAN_CLEAN_REASON = "Checked by the manual review scan: no bars found; waiting for the queue"
 METHOD = "manual_bars"
 IMAGE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "bmp", "gif", "avif")
 MAX_MASK_BYTES = 32 * 1024 * 1024
@@ -665,7 +667,9 @@ def _scan_one(job: dict) -> str:
         if bar_pages:
             store.skip_job(book_id, f"{SCAN_PREFIX} ({len(bar_pages)} page(s))")
             return "found"
-        store.defer_job(book_id, None)
+        # The event log needs a message (None failed on 2026-12-23 and sent
+        # 14 clean books down the error path).
+        store.defer_job(book_id, SCAN_CLEAN_REASON)
         return "clean"
     except Exception as exc:  # one bad book must not end the scan
         try:
