@@ -396,6 +396,10 @@ class ReviewScanTests(unittest.TestCase):
         self.assertTrue(bars["last_error"].startswith(manual_review.SCAN_PREFIX))
         clean = self.book("Clean")
         self.assertEqual((clean["state"], clean["attempts"]), ("queued", before_attempts))
+        # Put back on the clean path, not via the error handler (2026-12-23: a
+        # None reason failed the event log, and 14 clean books took the error
+        # path, ending in the same state with a misleading "check failed").
+        self.assertEqual(clean["last_error"], manual_review.SCAN_CLEAN_REASON)
         self.assertEqual(json.loads(clean["detected_methods"]), [])   # the worker won't check it again
         # 3D/AI books never get bar passes, so they aren't checked or moved.
         self.assertNotIn("AI", self.detected)
@@ -408,6 +412,7 @@ class ReviewScanTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in detail["pages"] if p["flagged"]], ["002.png"])
         status = self.client.get("/api/manual-review/scan").get_json()
         self.assertEqual((status["found"], status["checked"], status["running"]), (1, 2, False))
+        self.assertEqual((status.get("clean"), status.get("error")), (1, None))
 
     def test_a_book_changed_since_discovery_is_not_checked(self):
         path = self.books["Bars"]
