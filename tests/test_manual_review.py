@@ -331,6 +331,110 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertFalse(Path(manual_review.review_root()).exists())
 
 
+class ReviewScanTests(unittest.TestCase):
+    """"Find more books": queued books are checked, the ones with bars come here."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        directory = Path(self.tmp.name)
+        self.root = directory / "comix"
+        self.books = {}
+        for name, tags in (("Bars", None), ("Clean", None), ("AI", "AI Generated")):
+            path = self.root / name / f"{name}.cbz"
+            path.parent.mkdir(parents=True)
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("001.png", bw_page())
+                archive.writestr("002.png", bw_page())
+                if tags:
+                    archive.writestr("ComicInfo.xml", f"<ComicInfo><Series>{name}</Series><Tags>{tags}</Tags></ComicInfo>")
+            self.books[name] = path
+        self.before = {name: path.read_bytes() for name, path in self.books.items()}
+        self.store = BacklogStore(str(directory / "state" / "backlog.sqlite3"))
+        scan_id = self.store.start_scan(str(self.root))
+        for path in self.books.values():
+            self.store.record_archive(scan_id, str(self.root), str(path), path.stat(), inspect_cbz_eligibility)
+        self.store.control_known_types_only(True)
+        self.detected = []
+
+        def detector(source, _job):
+            self.detected.append(Path(source).stem)
+            bars = ["002.png"] if Path(source).stem == "Bars" else []
+            return {"page_count": 2, "detected_methods": ["black_bars"] if bars else [],
+                    "pages_by_method": {"black_bars": bars, "transparent_black": [], "white_bars": [], "mosaic": []}}
+
+        self.manager = LibraryBacklog(self.store, lambda *a: {"path": ""}, detector=detector)
+        self.saved = dict(manual_review._config)
+        manual_review.configure(backlog=self.manager, state_dir=str(directory / "state"),
+                                workspace_root=api.WORKSPACE_ROOT, sort_key=api.natural_sort_key)
+        patcher = mock.patch.object(manual_review, "SCHEDULE_ROOT", str(self.root))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = api.app.test_client()
+
+    def tearDown(self):
+        manual_review._config.clear()
+        manual_review._config.update(self.saved)
+        self.tmp.cleanup()
+
+    def book(self, name):
+        with self.store.connect() as db:
+            return dict(db.execute("SELECT * FROM books WHERE source_path=?", (str(self.books[name]),)).fetchone())
+
+    def scan(self, count=5):
+        res = self.client.post("/api/manual-review/scan", json={"count": count}, headers={"Origin": "http://localhost:5000"})
+        deadline = time.time() + 10
+        while manual_review._scan.get("running") and time.time() < deadline:
+            time.sleep(0.05)
+        return res
+
+    def test_books_with_bars_come_here_and_clean_ones_go_back_unchanged(self):
+        before_attempts = self.book("Clean")["attempts"]
+        self.assertEqual(self.scan().status_code, 200)
+
+        bars = self.book("Bars")
+        self.assertEqual(bars["state"], "skipped")
+        self.assertTrue(bars["last_error"].startswith(manual_review.SCAN_PREFIX))
+        clean = self.book("Clean")
+        self.assertEqual((clean["state"], clean["attempts"]), ("queued", before_attempts))
+        self.assertEqual(json.loads(clean["detected_methods"]), [])   # the worker won't check it again
+        # 3D/AI books never get bar passes, so they aren't checked or moved.
+        self.assertNotIn("AI", self.detected)
+        self.assertEqual(self.book("AI")["state"], "queued")
+        self.assertEqual({n: p.read_bytes() for n, p in self.books.items()}, self.before)  # no file written
+
+        listed = self.client.get("/api/manual-review/books").get_json()["books"]
+        self.assertEqual([b["name"] for b in listed], ["Bars.cbz"])
+        detail = self.client.get(f"/api/manual-review/books/{bars['id']}").get_json()
+        self.assertEqual([p["name"] for p in detail["pages"] if p["flagged"]], ["002.png"])
+        status = self.client.get("/api/manual-review/scan").get_json()
+        self.assertEqual((status["found"], status["checked"], status["running"]), (1, 2, False))
+
+    def test_a_book_changed_since_discovery_is_not_checked(self):
+        path = self.books["Bars"]
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+        self.scan()
+        self.assertNotIn("Bars", self.detected)
+        self.assertEqual(self.book("Bars")["state"], "queued")
+
+    def test_the_scan_refuses_to_start_while_the_queue_runs_and_stops_if_it_starts(self):
+        with mock.patch.object(self.store, "queue_control", return_value="running"):
+            self.assertEqual(self.scan().status_code, 409)
+        self.assertEqual(self.detected, [])
+        # Started while paused, then the queue starts before the first book.
+        controls = iter(["paused"] + ["running"] * 10)
+        with mock.patch.object(self.store, "queue_control", side_effect=lambda: next(controls)):
+            self.scan()
+        self.assertEqual(self.detected, [])
+        self.assertIn("queue was started", self.client.get("/api/manual-review/scan").get_json()["stopped_because"])
+
+    def test_scan_needs_the_page_itself_and_a_sane_count(self):
+        self.assertEqual(self.client.post("/api/manual-review/scan", json={"count": 5}).status_code, 403)
+        for bad in (0, 201, "100", True):
+            self.assertEqual(self.client.post("/api/manual-review/scan", json={"count": bad},
+                                              headers={"Origin": "http://localhost:5000"}).status_code, 400, bad)
+
+
 class PipelineWiringTests(unittest.TestCase):
     def test_manual_bars_needs_masks_and_runs_alone(self):
         with tempfile.TemporaryDirectory() as directory:

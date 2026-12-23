@@ -28,8 +28,11 @@ Access: by default only this computer may use the page. The operator can let
 other networks in (a phone on the home VPN, say) by listing them in
 ``<state>/manual_review_access.json``; see ``_load_access``. That opens the
 review routes only, never the rest of Camelia. Every request must also come
-from the page itself, never from another website's page (see ``_allowed``). Nothing here loads a model in
-the web process: suggestions run in a subprocess (manual_review_suggest.py).
+from the page itself, never from another website's page (see ``_allowed``).
+
+The review scan (bottom of this file) runs Camelia's own detector in a thread
+of the web process, as the worker does. Suggestions are the only other model
+use, and they run in a subprocess (manual_review_suggest.py).
 """
 from __future__ import annotations
 
@@ -41,6 +44,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -49,9 +53,13 @@ import ipaddress
 from flask import Blueprint, Response, jsonify, request, send_file
 from PIL import Image, ImageFilter, ImageOps
 
+from library_backlog import BAR_METHODS, DEFER_PAGE_COUNT, SCHEDULE_ROOT, bar_excluded_style_tag
+
 blueprint = Blueprint("manual_review", __name__)
 
 SET_ASIDE_PREFIX = "Set aside: bar censorship detected on black-and-white"
+# Books the review scan (below) found bars in, color or black-and-white.
+SCAN_PREFIX = "Set aside for manual review: bar censorship detected"
 METHOD = "manual_bars"
 IMAGE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "bmp", "gif", "avif")
 MAX_MASK_BYTES = 32 * 1024 * 1024
@@ -266,10 +274,10 @@ def list_books():
     with _config["backlog"].store.connect() as db:
         rows = db.execute(
             """SELECT id, source_path, state, last_error FROM books
-               WHERE (state='skipped' AND last_error LIKE ?)
+               WHERE (state='skipped' AND (last_error LIKE ? OR last_error LIKE ?))
                   OR selected_sequence LIKE ?
                ORDER BY source_path""",
-            (SET_ASIDE_PREFIX + "%", f'%"{METHOD}"%'),
+            (SET_ASIDE_PREFIX + "%", SCAN_PREFIX + "%", f'%"{METHOD}"%'),
         ).fetchall()
     books = []
     for row in rows:
@@ -594,3 +602,131 @@ def masks_for_job(job: dict) -> dict[str, str]:
     if missing:
         raise ReviewNotUsable(f"Reviewer mask file missing: {missing[0]}")
     return masks
+
+
+# ------------------------------------------------------------- review scan
+#
+# Finds more books for this page. Queued books are checked with Camelia's own
+# detector, one at a time, the same way the worker checks them; a book with
+# bars on any page (color or black-and-white) is set aside here instead of
+# going to the bar models, and a book without bars goes back in the queue
+# unchanged, with its check saved so the worker doesn't repeat it. No file is
+# ever written.
+#
+# The worker and the scan never handle the same book: each book is taken with
+# the worker's own claim (queued -> processing, atomic), and the scan refuses
+# to start, and stops, whenever the queue is running.
+
+SCAN_MAX_TARGET = 200
+SCAN_TRIES_PER_FIND = 15      # about 1 in 8 queued books has bars (2026-12, 243/1,993)
+
+_scan_lock = threading.Lock()
+_scan: dict = {"running": False}
+
+
+def _scan_candidates(limit: int) -> list[dict]:
+    """Queued, unchecked X:\\comix books in random order, for a mix of everything."""
+    with _config["backlog"].store.connect() as db:
+        rows = db.execute(
+            """SELECT * FROM books
+               WHERE state='queued' AND auto_detect=1 AND detected_methods IS NULL
+                 AND attempts <= max_retries AND root_path = ? COLLATE NOCASE
+                 AND archive_page_count > 0 AND archive_page_count <= ?
+               ORDER BY random() LIMIT ?""",
+            (SCHEDULE_ROOT, DEFER_PAGE_COUNT, limit),
+        ).fetchall()
+    # 3D and AI books never get bar passes (the worker drops them), so they
+    # would only be set aside for nothing.
+    return [dict(row) for row in rows if not bar_excluded_style_tag(row["metadata_tags"])]
+
+
+def _scan_one(job: dict) -> str:
+    """Check one book. Returns found, clean, changed, busy or error."""
+    store = _config["backlog"].store
+    claimed = store.claim_job(book_id=job["id"])
+    if claimed is None:
+        return "busy"   # the worker or a person got to it first
+    book_id = claimed["id"]
+    try:
+        current = os.stat(claimed["source_path"])
+        if (current.st_size, current.st_mtime_ns) != (claimed["file_size"], claimed["mtime_ns"]):
+            store.defer_job(book_id, "Source changed since discovery; recrawl before processing")
+            return "changed"
+        store.mark_detection_started(book_id)
+        started = time.perf_counter()
+        detection = _config["backlog"].detector(claimed["source_path"], claimed)
+        current = os.stat(claimed["source_path"])
+        if (current.st_size, current.st_mtime_ns) != (claimed["file_size"], claimed["mtime_ns"]):
+            store.defer_job(book_id, "Source changed during censorship check")
+            return "changed"
+        store.save_detection(book_id, detection, time.perf_counter() - started)
+        pages = (detection.get("pages_by_method") or {})
+        bar_pages = {name for method in BAR_METHODS for name in pages.get(method, [])}
+        if bar_pages:
+            store.skip_job(book_id, f"{SCAN_PREFIX} ({len(bar_pages)} page(s))")
+            return "found"
+        store.defer_job(book_id, None)
+        return "clean"
+    except Exception as exc:  # one bad book must not end the scan
+        try:
+            store.defer_job(book_id, f"Review scan check failed: {type(exc).__name__}: {exc}")
+        except Exception:
+            pass
+        _scan["last_error"] = f"{os.path.basename(claimed['source_path'])}: {type(exc).__name__}: {exc}"
+        return "error"
+
+
+def _run_scan(target: int) -> None:
+    store = _config["backlog"].store
+    try:
+        candidates = _scan_candidates(target * SCAN_TRIES_PER_FIND)
+        _scan["candidates"] = len(candidates)
+        for job in candidates:
+            if _scan["found"] >= target or _scan["stop"]:
+                break
+            if store.queue_control() == "running":
+                _scan["stopped_because"] = "The queue was started; the scan stopped so they don't compete"
+                break
+            _scan["current"] = os.path.basename(job["source_path"])
+            outcome = _scan_one(job)
+            _scan["checked"] += 1
+            _scan[outcome] = _scan.get(outcome, 0) + 1
+    finally:
+        _scan.update(running=False, current=None, finished_at=_utc_now())
+
+
+@blueprint.route("/api/manual-review/scan", methods=["GET"])
+def scan_status():
+    if not _read_allowed():
+        return _refused()
+    return jsonify({k: v for k, v in _scan.items() if k != "stop"})
+
+
+@blueprint.route("/api/manual-review/scan", methods=["POST"])
+def scan_start():
+    """Start finding up to ``count`` more books with bars for this page."""
+    if not _write_allowed():
+        return _refused()
+    data = request.get_json(silent=True) or {}
+    count = data.get("count", 100)
+    if type(count) is not int or not 1 <= count <= SCAN_MAX_TARGET:
+        return jsonify({"error": f"Choose 1 to {SCAN_MAX_TARGET} books"}), 400
+    store = _config["backlog"].store
+    with _scan_lock:
+        if _scan.get("running"):
+            return jsonify({"error": "A scan is already running"}), 409
+        if store.queue_control() == "running" or store.processing_book() is not None:
+            return jsonify({"error": "Pause the queue and let the current book finish first"}), 409
+        _scan.clear()
+        _scan.update(running=True, stop=False, target=count, checked=0, found=0,
+                     started_at=_utc_now(), current=None, last_error=None)
+        threading.Thread(target=_run_scan, args=(count,), name="manual-review-scan", daemon=True).start()
+    return jsonify({"started": True, "target": count})
+
+
+@blueprint.route("/api/manual-review/scan/stop", methods=["POST"])
+def scan_stop():
+    if not _write_allowed():
+        return _refused()
+    _scan["stop"] = True
+    return jsonify({"stopping": bool(_scan.get("running"))})
