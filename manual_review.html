@@ -10,6 +10,9 @@
   body { margin:0; font:14px system-ui, sans-serif; background:var(--bg); color:var(--text); display:grid; grid-template-columns: 300px 1fr; height:100vh; height:100dvh; overflow:hidden; }
   aside { border-right:1px solid var(--line); overflow:auto; background:var(--panel); }
   aside h1 { font-size:15px; margin:12px; }
+  aside .head { display:flex; align-items:center; justify-content:space-between; }
+  #books-close { display:none; background:none; border:0; color:var(--text); font-size:30px; line-height:1; padding:4px 14px; cursor:pointer; }
+  #backdrop { position:fixed; inset:0; z-index:9; background:rgba(0,0,0,.45); }
   aside .hint { color:var(--dim); margin:0 12px 8px; font-size:12px; }
   aside label { margin:0 12px 8px; display:block; color:var(--dim); font-size:12px; }
   #books button { display:block; width:100%; text-align:left; background:none; border:0; border-top:1px solid var(--line); color:var(--text); padding:8px 12px; cursor:pointer; font-size:13px; }
@@ -53,15 +56,17 @@
     body { grid-template-columns: 1fr; }
     aside { position:fixed; inset:0 15% 0 0; z-index:10; display:none; box-shadow: 0 0 40px #000; }
     body.books-open aside { display:block; }
+    #books-close { display:block; }
     #books-toggle { display:inline-block; }
     .sep { display:none; }
   }
 </style>
 </head>
 <body>
+<div id="backdrop" hidden></div>
 <aside>
-  <h1>Manual bar review</h1>
-  <p class="hint">Books set aside because the detector flagged bars on black-and-white pages. Mark real bars only; Submit repairs just those areas.</p>
+  <div class="head"><h1>Manual bar review</h1><button id="books-close" aria-label="Close the book list">&times;</button></div>
+  <p class="hint">Books where the detector flagged bars. Mark real bars only; Submit repairs just those areas.</p>
   <div class="tabs" role="tablist">
     <button id="tab-todo" role="tab" aria-selected="true">To review</button>
     <button id="tab-done" role="tab" aria-selected="false">Reviewed</button>
@@ -181,7 +186,10 @@ function renderBooks() {
       s.textContent = `${label} · ${when}`;
       if (cls) s.classList.add(cls);
     } else {
-      s.textContent = b.review === "saved_not_started" ? "Saved, not started: submit again" : b.state;
+      // The set-aside reason ends with "(n page(s))": the detector's flagged count.
+      const flagged = /\((\d+) page\(s\)\)/.exec(b.last_error || "");
+      s.textContent = b.review === "saved_not_started" ? "Saved, not started: submit again"
+        : flagged ? `${flagged[1]} flagged page${flagged[1] === "1" ? "" : "s"}` : b.state;
     }
     btn.append(s);
     btn.addEventListener("click", () => openBook(b.id));
@@ -191,7 +199,7 @@ function renderBooks() {
 
 async function openBook(id) {
   if (book && Object.keys(marks).length && !confirm("Leave this book? Unsubmitted marks will be lost.")) return;
-  document.body.classList.remove("books-open");
+  setBooksOpen(false);
   status("Loading book…");
   book = await api("GET", `/api/manual-review/books/${id}`);
   pages = book.pages;
@@ -514,7 +522,15 @@ function updateSummary() {
   $("summary").textContent = book ? `${marked} page(s) marked, ${none} marked "nothing here"` : "";
 }
 
-$("books-toggle").addEventListener("click", () => document.body.classList.toggle("books-open"));
+// The book list is a drawer on narrow screens: Books opens it; the ×, a tap
+// on the dimmed page beside it, Escape, or picking a book closes it.
+function setBooksOpen(open) {
+  document.body.classList.toggle("books-open", open);
+  $("backdrop").hidden = !open || !matchMedia("(max-width: 900px)").matches;
+}
+$("books-toggle").addEventListener("click", () => setBooksOpen(!document.body.classList.contains("books-open")));
+$("books-close").addEventListener("click", () => setBooksOpen(false));
+$("backdrop").addEventListener("click", () => setBooksOpen(false));
 $("prev").addEventListener("click", () => go(-1));
 $("next").addEventListener("click", () => go(1));
 $("flagged-only").addEventListener("change", async () => { saveCurrent(); buildView(); pos = 0; await showPage(); });
@@ -602,6 +618,7 @@ async function watch(id) {
   await loadBooks();
 }
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { setBooksOpen(false); return; }
   if (e.target.tagName === "INPUT") return;
   if (e.key === "ArrowLeft") go(-1);
   else if (e.key === "ArrowRight") go(1);
@@ -635,11 +652,16 @@ async function scanStatus() {
   return s;
 }
 let scanSeen = -1;
+let scanTimer = null;
+// One polling loop only: every call cancels the pending one first.
 async function pollScan() {
+  clearTimeout(scanTimer);
   const s = await scanStatus().catch(() => null);
-  if (!s) return;
-  if (s.found !== scanSeen) { scanSeen = s.found; await loadBooks(); }   // new finds appear as they come
-  if (s.running) setTimeout(pollScan, 5000);
+  if (s && s.found !== scanSeen) { scanSeen = s.found; await loadBooks().catch(() => {}); }   // new finds appear as they come
+  // Keep watching even when no scan is running, so a scan started elsewhere
+  // (another device, or after this page loaded) still shows its finds here.
+  // A failed check (a phone losing signal) just tries again later.
+  scanTimer = setTimeout(pollScan, s && s.running ? 5000 : 30000);
 }
 $("scan-start").addEventListener("click", async () => {
   try {
