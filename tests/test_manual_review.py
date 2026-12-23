@@ -282,6 +282,38 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(self.started, [])
         self.assertEqual(self.store.book_progress(str(self.book))["state"], "skipped")
 
+    def test_no_bars_after_an_unstarted_repair_takes_the_book_out_of_the_queue(self):
+        # 2026-12-23, "Inran Jukujo Shimai": a Submit with marks queued the book but
+        # its run didn't start; a later "nothing here" review left it queued, so the
+        # worker would have picked it up with no masks.
+        def busy(_book_id):
+            raise ValueError("The queue is running")
+        self.manager.run_one_book = busy
+        res = self.post(f"/api/manual-review/books/{self.book_id}/submit",
+                        {"pages": [{"index": 0, "mask": mask_url((40, 80, 160, 160))}]})
+        self.assertEqual(res.get_json()["status"], "saved_not_started")
+        self.assertEqual(self.job()["state"], "queued")
+
+        res = self.post(f"/api/manual-review/books/{self.book_id}/submit", {"pages": [], "nothing": [0, 1]})
+        self.assertIn("cancelled", res.get_json()["message"])
+        job = self.job()
+        self.assertEqual(job["state"], "skipped")
+        self.assertTrue(job["last_error"].startswith(manual_review.SET_ASIDE_PREFIX))
+        listed = self.client.get("/api/manual-review/books").get_json()["books"]
+        self.assertEqual([(b["id"], b["review"]) for b in listed], [(self.book_id, "no_bars")])
+
+    def test_no_bars_leaves_a_book_queued_for_other_methods_alone(self):
+        self.store.requeue_book(str(self.book), ["black_bars"], True)
+        self.post(f"/api/manual-review/books/{self.book_id}/submit", {"pages": [], "nothing": [0]})
+        self.assertEqual(self.job()["state"], "queued")
+
+    def test_return_to_set_aside_never_touches_a_claimed_book(self):
+        self.store.requeue_book(str(self.book), ["manual_bars"], True)
+        with self.store.connect() as db:
+            db.execute("UPDATE books SET state='processing' WHERE id=?", (self.book_id,))
+        self.assertFalse(self.store.return_to_set_aside(self.book_id, "x"))
+        self.assertEqual(self.job()["state"], "processing")
+
     def test_a_book_changed_after_review_is_held_not_repainted(self):
         self.post(f"/api/manual-review/books/{self.book_id}/submit",
                   {"pages": [{"index": 0, "mask": mask_url((40, 80, 160, 160))}]})
