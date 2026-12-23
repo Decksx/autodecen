@@ -36,6 +36,10 @@
   .tabs button { flex:1; background:#2a2f3a; color:var(--dim); border:1px solid var(--line); border-radius:4px; padding:7px 4px; font-size:13px; cursor:pointer; }
   .tabs button[aria-selected="true"] { color:#fff; border-color:var(--accent); background:#3a2326; }
   #books .result-ok { color:var(--ok); }
+  .scan { border-top:1px solid var(--line); padding:4px 0 12px; }
+  .scan h2 { font-size:13px; margin:10px 12px 6px; }
+  .scan button, .scan input { background:#2a2f3a; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:6px 10px; margin-left:12px; }
+  .scan label { display:inline-block; }
   #books .result-warn { color:#f5a524; }
   footer { padding:6px 10px; border-top:1px solid var(--line); color:var(--dim); font-size:12px; display:flex; gap:16px; flex-wrap:wrap; }
   #status { color:var(--text); }
@@ -63,6 +67,13 @@
     <button id="tab-done" role="tab" aria-selected="false">Reviewed</button>
   </div>
   <div id="books" role="list"></div>
+  <div class="scan">
+    <h2>Find more books</h2>
+    <p class="hint">Checks queued books with Camelia's detector and brings the ones with bars here. No file is changed. The queue must be paused.</p>
+    <label>How many <input type="number" id="scan-count" min="1" max="200" value="100" style="width:70px"></label>
+    <button id="scan-start">Start</button> <button id="scan-stop" hidden>Stop</button>
+    <p id="scan-status" class="hint" role="status"></p>
+  </div>
 </aside>
 <main>
   <div class="bar" role="toolbar" aria-label="Review tools">
@@ -607,6 +618,40 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "z" && (e.ctrlKey || e.metaKey)) undoLast();
 });
 window.addEventListener("resize", () => { if (book) layout(); });
+
+// ---- review scan: find more books with bars among the queued ones.
+async function scanStatus() {
+  const s = await api("GET", "/api/manual-review/scan");
+  $("scan-start").hidden = Boolean(s.running);
+  $("scan-stop").hidden = !s.running;
+  if (s.checked === undefined) { $("scan-status").textContent = ""; return s; }
+  const parts = [`${s.found} of ${s.target} found`, `${s.checked} books checked`];
+  if (s.error) parts.push(`${s.error} couldn't be checked`);
+  let line = (s.running ? "Scanning… " : "Last scan: ") + parts.join(", ") + ".";
+  if (s.running && s.current) line += ` Now: ${s.current}`;
+  if (s.stopped_because) line += ` ${s.stopped_because}.`;
+  if (!s.running && s.found < s.target && !s.stopped_because && s.checked >= (s.candidates || 0)) line += " No more queued books to check.";
+  $("scan-status").textContent = line;
+  return s;
+}
+let scanSeen = -1;
+async function pollScan() {
+  const s = await scanStatus().catch(() => null);
+  if (!s) return;
+  if (s.found !== scanSeen) { scanSeen = s.found; await loadBooks(); }   // new finds appear as they come
+  if (s.running) setTimeout(pollScan, 5000);
+}
+$("scan-start").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/manual-review/scan", { count: Number($("scan-count").value) });
+    pollScan();
+  } catch (err) { $("scan-status").textContent = err.message; }
+});
+$("scan-stop").addEventListener("click", async () => {
+  await api("POST", "/api/manual-review/scan/stop", {});
+  $("scan-status").textContent = "Stopping after the current book…";
+});
+pollScan();
 loadBooks().catch((err) => status(`Couldn't load the book list: ${err.message}`));
 </script>
 </body>
