@@ -103,6 +103,7 @@
     <button id="use-suggest" title="Copy the suggestion (blue) into your marks">Use suggestion</button>
     <button id="clear" title="Clear this page's marks">Clear page</button>
     <button id="nothing" aria-pressed="false" title="Reviewed: no bars on this page (N)">Nothing here</button>
+    <button id="book-clean" title="The whole book has no real bars: record it and open the next book (W)">Whole book: no bars</button>
     <span class="sep"></span>
     <label><input type="checkbox" id="snap-on" checked> Snap</label>
     <button id="preview-snap" title="Show (green) what Snap keeps from your marks on this page">Preview snap</button>
@@ -112,7 +113,7 @@
   </div>
   <div id="stage"><div id="wrap"><canvas id="page"></canvas><canvas id="suggest"></canvas><canvas id="previous"></canvas><canvas id="mask"></canvas><canvas id="snap"></canvas></div></div>
   <footer><span id="status" role="status">Pick a book.</span><span id="summary"></span><span id="last-input"></span>
-    <span class="keys">Keys: &larr;/&rarr; page, B brush, L lasso, X box, E eraser, N nothing here, [ ] size, +/- zoom, 0 fit, Ctrl+Z undo</span></footer>
+    <span class="keys">Keys: &larr;/&rarr; page, B brush, L lasso, X box, E eraser, N nothing here, W whole book no bars, [ ] size, +/- zoom, 0 fit, Ctrl+Z undo</span></footer>
 </main>
 <script>
 "use strict";
@@ -611,6 +612,36 @@ $("submit").addEventListener("click", async () => {
     $("submit").disabled = false;
   }
 });
+// "Whole book: no bars": for a book the reviewer knows is uncensored, without
+// paging through it. Recorded like any no-bars review; the detector-flagged
+// pages (the false alarms, the useful part for training) are saved as "no
+// bar" samples, and pages nobody looked at are not. Then the next book opens.
+$("book-clean").addEventListener("click", async () => {
+  if (!book) return;
+  saveCurrent();
+  const markedCount = Object.values(marks).filter((m) => m.mask).length;
+  const question = markedCount
+    ? `You've marked bars on ${markedCount} page(s) of this book. Discard them and record the whole book as having no real bars?`
+    : "Record the whole book as having no real bars? Nothing in it will be changed.";
+  if (!confirm(question)) return;
+  const flagged = pages.filter((p) => p.flagged).map((p) => p.index);
+  const doneId = book.id;
+  $("book-clean").disabled = true;
+  try {
+    const r = await api("POST", `/api/manual-review/books/${doneId}/submit`, { pages: [], nothing: flagged });
+    marks = {};
+    updateSummary();
+    await loadBooks();
+    const next = books.find((b) => !reviewed(b) && b.id !== doneId);
+    if (next) { await openBook(next.id); status(`Recorded: no bars. Now: ${next.name}`); }
+    else status(`${r.message} That was the last book to review.`);
+  } catch (err) {
+    status(err.message);
+  } finally {
+    $("book-clean").disabled = false;
+  }
+});
+
 async function watch(id) {
   const b = await api("GET", `/api/manual-review/books/${id}`);
   if (b.state === "queued" || b.state === "processing") { status(`Repairing… (${b.state})`); setTimeout(() => watch(id), 3000); return; }
@@ -627,6 +658,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "x") setTool("box");
   else if (e.key === "e") setTool("erase");
   else if (e.key === "n") $("nothing").click();
+  else if (e.key === "w") $("book-clean").click();
   else if (e.key === "[") $("size").value = Math.max(2, Number($("size").value) - 4);
   else if (e.key === "]") $("size").value = Math.min(400, Number($("size").value) + 4);
   else if (e.key === "+" || e.key === "=") setZoom(zoom * 1.5);
