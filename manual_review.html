@@ -23,7 +23,7 @@
   .bar button:disabled { opacity:.45; }
   .sep { width:1px; height:22px; background:var(--line); margin:0 4px; }
   #books-toggle { display:none; }
-  /* The stage handles every touch itself: fingers pan and pinch, the pen draws.
+  /* The stage handles every touch itself: one finger draws or moves, two pan and pinch, the pen draws.
      Leaving the browser's own gestures on would scroll the page mid-stroke. */
   #stage { position:relative; overflow:auto; padding:10px; touch-action:none; min-height:0; }
   #wrap { position:relative; margin:0 auto; }
@@ -90,12 +90,12 @@
     <span class="sep"></span>
     <label><input type="checkbox" id="snap-on" checked> Snap</label>
     <button id="preview-snap" title="Show (green) what Snap keeps from your marks on this page">Preview snap</button>
-    <label><input type="checkbox" id="finger-draws"> Finger draws</label>
+    <button id="finger-mode" title="What one finger does. It draws until the pen is used, then it moves the page so a resting palm can't paint. Two fingers always pan and zoom.">Finger: draw</button>
     <span class="sep"></span>
     <button id="submit" class="primary">Submit book</button>
   </div>
   <div id="stage"><div id="wrap"><canvas id="page"></canvas><canvas id="suggest"></canvas><canvas id="previous"></canvas><canvas id="mask"></canvas><canvas id="snap"></canvas></div></div>
-  <footer><span id="status" role="status">Pick a book.</span><span id="summary"></span>
+  <footer><span id="status" role="status">Pick a book.</span><span id="summary"></span><span id="last-input"></span>
     <span class="keys">Keys: &larr;/&rarr; page, B brush, L lasso, X box, E eraser, N nothing here, [ ] size, +/- zoom, 0 fit, Ctrl+Z undo</span></footer>
 </main>
 <script>
@@ -306,15 +306,21 @@ function pushUndo() {
   if (undo.length > UNDO_LIMIT) undo.shift();
 }
 
-// ---- input: pen and mouse draw; fingers pan and pinch (unless "Finger draws").
+// ---- input. Pen and mouse always draw. Two fingers always pan and pinch.
+// One finger draws until a pen has been used on this page, then it moves the
+// page instead (palm rejection); the "Finger" button overrides either way.
 let drawing = null;
 const touches = new Map();   // pointerId -> last {x, y}, for fingers that navigate
 let pinch = null;
 let penSeen = false;
+let fingerMode = null;       // "draw" | "move" when chosen by hand; null = automatic
 
-function draws(e) {
-  if (e.pointerType === "touch") return $("finger-draws").checked && !penSeen && touches.size === 0;
-  return e.button === 0 || e.pointerType === "pen";
+function fingersDraw() { return fingerMode ? fingerMode === "draw" : !penSeen; }
+function showFingerMode() { $("finger-mode").textContent = fingersDraw() ? "Finger: draw" : "Finger: move"; }
+
+function startPinch() {
+  const [a, b] = [...touches.values()];
+  pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y), zoom, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
 }
 
 // The S Pen side button arrives as the secondary button (2), some pens use the
@@ -327,24 +333,51 @@ function strokeTool(e) {
 // refuses it, the stroke simply ends at the edge, so a failure is ignored.
 function capture(e) { try { stage.setPointerCapture(e.pointerId); } catch (_) { /* see above */ } }
 
+// What the page made of the last touch, shown in the footer, so a device that
+// behaves differently from the tested ones can be diagnosed from a screenshot.
+function noteInput(e, action) {
+  $("last-input").textContent = `Last touch: ${e.pointerType || "?"}${e.isPrimary ? "" : " (extra finger)"} → ${action}`;
+}
+
 stage.addEventListener("pointerdown", (e) => {
-  if (e.pointerType === "pen") penSeen = true;
+  if (e.pointerType === "pen" && !penSeen) { penSeen = true; showFingerMode(); }
   if (!book) return;
-  if (!draws(e)) {
-    if (e.pointerType !== "touch") return;
-    capture(e);
-    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (touches.size === 2) {
-      const [a, b] = [...touches.values()];
-      pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y), zoom };
+  if (e.pointerType === "touch") {
+    // isPrimary marks the first finger of a new touch: no other finger is
+    // down, whatever this page believes. A lift the page never heard about
+    // (the finger left the page area first) would otherwise leave a "finger"
+    // behind forever, and every later touch would only pan. (2026-12-22: one
+    // finger would not draw at all on David's phone.)
+    if (e.isPrimary) {
+      touches.clear();
+      pinch = null;
+      if (drawing && drawing.touch) drawing = null;
     }
+    // A second finger means pan or zoom. If the first finger had started a
+    // stroke, take it back, so beginning a pinch never leaves a stray mark.
+    if (drawing && drawing.touch) {
+      mctx.putImageData(undo.pop(), 0, 0);
+      sctx.clearRect(0, 0, snapCanvas.width, snapCanvas.height);
+      touches.set(drawing.id, drawing.screen);
+      drawing = null;
+    }
+    if (touches.size > 0 || !fingersDraw()) {
+      capture(e);
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size === 2) startPinch();
+      noteInput(e, touches.size === 2 ? "pan/zoom" : "move page");
+      return;
+    }
+  } else if (!(e.button === 0 || e.pointerType === "pen")) {
     return;
   }
   e.preventDefault();
+  noteInput(e, `draw (${strokeTool(e)})`);
   capture(e);
   pushUndo();
   const p = toPage(e);
-  drawing = { id: e.pointerId, tool: strokeTool(e), start: p, last: p, points: [p] };
+  drawing = { id: e.pointerId, tool: strokeTool(e), start: p, last: p, points: [p],
+              touch: e.pointerType === "touch", screen: { x: e.clientX, y: e.clientY } };
   sctx.clearRect(0, 0, snapCanvas.width, snapCanvas.height);
   if (drawing.tool === "brush" || drawing.tool === "erase") stroke(drawing.tool, p, p);
 });
@@ -357,11 +390,17 @@ stage.addEventListener("pointermove", (e) => {
     if (touches.size === 1) { stage.scrollLeft -= now.x - last.x; stage.scrollTop -= now.y - last.y; }
     else if (touches.size === 2 && pinch) {
       const [a, b] = [...touches.values()];
-      setZoom(pinch.zoom * Math.hypot(a.x - b.x, a.y - b.y) / pinch.dist, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      setZoom(pinch.zoom * Math.hypot(a.x - b.x, a.y - b.y) / pinch.dist, mid);
+      // Moving both fingers together drags the page as well.
+      stage.scrollLeft -= mid.x - pinch.mid.x;
+      stage.scrollTop -= mid.y - pinch.mid.y;
+      pinch.mid = mid;
     }
     return;
   }
   if (!drawing || e.pointerId !== drawing.id) return;
+  drawing.screen = { x: e.clientX, y: e.clientY };
   // A pen reports many samples per frame; using all of them keeps curves smooth.
   const samples = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
   for (const sample of samples.length ? samples : [e]) {
@@ -387,8 +426,10 @@ function endPointer(e) {
   markNotNothing();
   saveCurrent();
 }
-stage.addEventListener("pointerup", endPointer);
-stage.addEventListener("pointercancel", endPointer);
+// On the window, not the stage: a finger or pen lifted after leaving the page
+// area must still end its stroke or touch.
+window.addEventListener("pointerup", endPointer);
+window.addEventListener("pointercancel", endPointer);
 stage.addEventListener("contextmenu", (e) => e.preventDefault());   // pen button must not open a menu
 stage.addEventListener("wheel", (e) => {
   if (!e.ctrlKey || !book) return;
@@ -470,6 +511,7 @@ $("tab-todo").addEventListener("click", () => { tab = "todo"; renderBooks(); });
 $("tab-done").addEventListener("click", () => { tab = "done"; renderBooks(); });
 for (const t of ["brush", "lasso", "box", "erase"]) $(`tool-${t}`).addEventListener("click", () => setTool(t));
 $("undo").addEventListener("click", undoLast);
+$("finger-mode").addEventListener("click", () => { fingerMode = fingersDraw() ? "move" : "draw"; showFingerMode(); });
 $("zoom-in").addEventListener("click", () => setZoom(zoom * 1.5));
 $("zoom-out").addEventListener("click", () => setZoom(zoom / 1.5));
 $("zoom-fit").addEventListener("click", () => { zoom = 1; layout(); });
