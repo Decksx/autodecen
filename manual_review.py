@@ -67,6 +67,9 @@ LINE_WIDTH = 5          # bands thinner than this (outlines, lettering strokes) 
 MIN_SNAP_SHARE = 0.10   # below this share of the brush, no bar was found: keep the brush
 GROW_PIXELS = 4         # cover anti-aliased bar edges
 
+# Keeps SET_ASIDE_PREFIX, so the book stays in this page's list.
+NO_BARS_REASON = SET_ASIDE_PREFIX + " page(s); not processed (manual review: no bars)"
+
 _config: dict = {}
 _suggest_lock = threading.Lock()
 _suggest_running: set[int] = set()
@@ -210,6 +213,14 @@ def _page_names(source_path: str) -> list[str]:
         names = [m.filename.replace("\\", "/") for m in archive.infolist()
                  if not m.is_dir() and m.filename.rsplit(".", 1)[-1].lower() in IMAGE_EXTENSIONS]
     return sorted(names, key=_config["sort_key"])  # the order the pipeline extracts pages in
+
+
+def _sequence(book: dict) -> list[str]:
+    try:
+        value = json.loads(book.get("selected_sequence") or "[]")
+    except ValueError:
+        return []
+    return value if isinstance(value, list) else []
 
 
 def _flagged_pages(book: dict) -> list[str]:
@@ -540,7 +551,14 @@ def submit(book_id: int):
     with open(os.path.join(folder, "review.json"), "w", encoding="utf-8") as handle:
         json.dump(review, handle, indent=1, ensure_ascii=False)
     if not pages:
-        return jsonify({"status": "no_bars", "message": "Saved: no bars on this book, nothing to repair."})
+        # A book already queued for a manual repair (an earlier Submit whose run
+        # didn't start) goes back to set-aside, or the worker would later pick
+        # it up with no masks. Anything else queued for it is left alone.
+        message = "Saved: no bars on this book, nothing to repair."
+        if book["state"] == "queued" and _sequence(book) == [METHOD]:
+            if _config["backlog"].store.return_to_set_aside(book_id, NO_BARS_REASON):
+                message += " It was waiting for a repair; that's been cancelled."
+        return jsonify({"status": "no_bars", "message": message})
 
     backlog = _config["backlog"]
     try:
