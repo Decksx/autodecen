@@ -1518,6 +1518,23 @@ class BacklogStore:
             )
             self._event(db, "job_skipped", reason, book_id=book_id)
 
+    def return_to_set_aside(self, book_id: int, reason: str) -> bool:
+        """Put a still-queued book back to skipped with ``reason``; True if it changed.
+
+        For a book queued for a manual repair whose review then found no bars.
+        The state check is in the same UPDATE, so a book the worker has already
+        claimed is never changed under it: that returns False instead.
+        """
+        with self._lock, self.connect() as db:
+            changed = db.execute(
+                """UPDATE books SET state='skipped', current_stage=NULL, last_error=?, updated_at=?
+                   WHERE id=? AND state='queued'""",
+                (reason, utc_now(), book_id),
+            ).rowcount
+            if changed:
+                self._event(db, "job_skipped", reason, book_id=book_id)
+        return bool(changed)
+
     def cancel_job(self, book_id: int, reason: str) -> None:
         """Mark one claimed book skipped after its active work was cancelled."""
         now = utc_now()
